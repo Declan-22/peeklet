@@ -11,7 +11,7 @@ use gpui::{
 
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::ink;
-use super::panels::{ICON_PDF, PanelKind};
+use super::panels::{ICON_FILES, ICON_PDF, PanelKind};
 use super::root::{INK_PALETTE, INK_SIZE_MIN, MarkdownViewMode, RootView, Tab};
 use super::tooltip::render_anchored_tooltip;
 use crate::theme::WEIGHT_MEDIUM;
@@ -319,55 +319,77 @@ impl gpui::RenderOnce for TopBar {
                     .h(px(1.))
                     .bg(rgba(t.border_subtle)),
             )
-            .child(render_history_buttons(
-                t,
-                self.root.clone(),
-                self.can_undo,
-                self.can_redo,
-                shell_fade(&self.root, cx, "tab-undo"),
-                shell_fade(&self.root, cx, "tab-redo"),
-            ))
-            .child(render_sidebar_button(
-                t,
-                self.root.clone(),
-                shell_fade(&self.root, cx, "tb-sidebar"),
-            ))
-            .child(render_menu_button(
-                self.menu_open,
-                self.icon_animation,
-                t,
-                self.root.clone(),
-                shell_fade(&self.root, cx, "tb-menu"),
-            ))
-            .child(render_settings_button(
-                t,
-                self.root.clone(),
-                shell_fade(&self.root, cx, "tb-settings"),
-            ))
+            // Paint the left-side controls, sidebar spacer, and divider in a
+            // deferred layer above all tabs (priority 800 > 603) with an opaque
+            // `bg_sunken` backdrop so tabs scrolled or dragged past the left
+            // edge of the tab bar are completely hidden behind them.
             .child(
-                div()
-                    .w(px((self.sidebar_width - TOP_BAR_CONTROL_CLUSTER_WIDTH).max(0.)))
-                    .h_full()
-                    .flex_shrink_0(),
-            )
-            // Keep the divider's layout slot alive throughout the close
-            // animation. It grows into place instead of being inserted after
-            // the tabs have already moved to the left.
-            .child(
-                div()
-                    .w(px(13.5 * (1.0 - self.sidebar_progress.clamp(0., 1.))))
-                    .h_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w(px(2.))
-                            .h(px(FOLDER_SEPARATOR_HEIGHT))
-                            .rounded(px(2.))
-                            .bg(rgba(t.border_subtle)),
-                    ),
+                deferred(
+                    div()
+                        .h_full()
+                        .pt(px(2.))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .bg(rgba(t.bg_sunken))
+                        .border_b_1()
+                        .border_color(rgba(t.border_subtle))
+                        .occlude()
+                        .child(render_history_buttons(
+                            t,
+                            self.root.clone(),
+                            self.can_undo,
+                            self.can_redo,
+                            shell_fade(&self.root, cx, "tab-undo"),
+                            shell_fade(&self.root, cx, "tab-redo"),
+                        ))
+                        .child(render_sidebar_button(
+                            t,
+                            self.root.clone(),
+                            shell_fade(&self.root, cx, "tb-sidebar"),
+                        ))
+                        .child(render_menu_button(
+                            self.menu_open,
+                            self.icon_animation,
+                            t,
+                            self.root.clone(),
+                            shell_fade(&self.root, cx, "tb-menu"),
+                        ))
+                        .child(render_settings_button(
+                            t,
+                            self.root.clone(),
+                            shell_fade(&self.root, cx, "tb-settings"),
+                        ))
+                        .child(
+                            div()
+                                .w(px((self.sidebar_width - TOP_BAR_CONTROL_CLUSTER_WIDTH)
+                                    .max(0.)))
+                                .h_full()
+                                .flex_shrink_0()
+                                .window_control_area(WindowControlArea::Drag),
+                        )
+                        // Keep the divider's layout slot alive throughout the close
+                        // animation. It grows into place instead of being inserted after
+                        // the tabs have already moved to the left.
+                        .child(
+                            div()
+                                .w(px(13.5 * (1.0 - self.sidebar_progress.clamp(0., 1.))))
+                                .h_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .w(px(2.))
+                                        .h(px(FOLDER_SEPARATOR_HEIGHT))
+                                        .rounded(px(2.))
+                                        .bg(rgba(t.border_subtle)),
+                                ),
+                        ),
+                )
+                .with_priority(800),
             )
             .child(TabBar {
                 root: self.root.clone(),
@@ -727,7 +749,7 @@ fn render_window_controls(t: crate::theme::Theme, _cx: &App) -> AnyElement {
                         Box::new(|window, _| window.remove_window()),
                     )),
             )
-            .with_priority(25000),
+            .with_priority(800),
         )
         .into_any_element()
 }
@@ -749,11 +771,89 @@ pub struct TabBar {
 }
 
 impl gpui::RenderOnce for TabBar {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
         let t = *crate::theme::active(cx);
+        const DRAG_GAP_W: f32 = 64.0;
         let root_for_scroll = self.root.clone();
         let root_for_move = self.root.clone();
         let root_for_up = self.root.clone();
+        let root_for_wheel = self.root.clone();
+        let (
+            tab_scroll_offset,
+            tab_reorder,
+            tab_slide_offsets,
+            left_occ,
+            total_tabs_w,
+            tab_widths,
+            tab_viewport_width,
+        ) = self
+            .root
+            .upgrade()
+            .map(|r| {
+                let s = r.read(cx);
+                (
+                    s.tab_scroll_offset,
+                    s.tab_reorder,
+                    s.tab_slide_offsets.clone(),
+                    s.left_occupancy(),
+                    s.total_tabs_width(),
+                    s.tab_widths.clone(),
+                    s.tab_viewport_width.clone(),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    0.0,
+                    None,
+                    std::collections::HashMap::new(),
+                    0.0,
+                    0.0,
+                    Rc::new(std::cell::RefCell::new(std::collections::HashMap::new())),
+                    Rc::new(std::cell::Cell::new(0.0)),
+                )
+            });
+        // Available width for the scrollable tab strip (measured from the
+        // actual `#tab-viewport` paint bounds, with an accurate initial estimate).
+        let measured_vp_w = tab_viewport_width.get();
+        let tab_vp_w = if measured_vp_w > 1.0 {
+            measured_vp_w
+        } else {
+            (window.viewport_size().width.as_f32()
+                - left_occ.max(TOP_BAR_CONTROL_CLUSTER_WIDTH)
+                - 138.0
+                - DRAG_GAP_W
+                - 80.0)
+                .max(120.0)
+        };
+        let max_scroll = (total_tabs_w - tab_vp_w).max(0.0);
+        let scroll_offset = tab_scroll_offset.clamp(0.0, max_scroll);
+        const RIGHT_FADE_W: f32 = 48.0;
+        const RIGHT_FADE_DRAG_W: f32 = RIGHT_FADE_W * 0.6;
+        const LEFT_FADE_W: f32 = 36.0;
+        let (dragged_overflows_left, dragged_overflows_right) = match tab_reorder {
+            Some(d) if d.active => {
+                let map = tab_widths.borrow();
+                let mut left_x = 8.0_f32;
+                let mut found = None;
+                for tab in &self.tabs {
+                    let w = map.get(&tab.id).copied().unwrap_or(120.0);
+                    if tab.id == d.tab_id {
+                        found = Some((left_x + d.offset_x - scroll_offset, w));
+                        break;
+                    }
+                    left_x += w;
+                }
+                if let Some((vis_left, w)) = found {
+                    (vis_left < LEFT_FADE_W, vis_left + w > tab_vp_w - RIGHT_FADE_W)
+                } else {
+                    (false, false)
+                }
+            }
+            _ => (false, false),
+        };
+        let show_left_fade = scroll_offset > 1.0 || dragged_overflows_left;
+        let show_right_fade = scroll_offset + 1.0 < max_scroll || dragged_overflows_right;
+        let vp_width_ref = tab_viewport_width.clone();
         div()
             .id("tab-bar")
             .flex_1()
@@ -773,6 +873,26 @@ impl gpui::RenderOnce for TabBar {
                     .h_full()
                     .pr(px(8.))
                     .overflow_hidden()
+                    .on_scroll_wheel(move |ev: &gpui::ScrollWheelEvent, _, cx| {
+                        let delta = match ev.delta {
+                            gpui::ScrollDelta::Pixels(p) => {
+                                let dx = p.x.as_f32();
+                                let dy = p.y.as_f32();
+                                if dx.abs() > dy.abs() { -dx } else { -dy }
+                            }
+                            gpui::ScrollDelta::Lines(p) => {
+                                if p.x.abs() > p.y.abs() {
+                                    -p.x * 48.0
+                                } else {
+                                    -p.y * 48.0
+                                }
+                            }
+                        };
+                        let _ = root_for_wheel.update(cx, |root, cx| {
+                            root.scroll_tabs(delta, tab_vp_w, cx);
+                        });
+                        cx.stop_propagation();
+                    })
                     .on_mouse_down(
                         MouseButton::Middle,
                         move |event: &gpui::MouseDownEvent, _, cx| {
@@ -784,21 +904,31 @@ impl gpui::RenderOnce for TabBar {
                     )
                     .on_mouse_move(move |event: &gpui::MouseMoveEvent, _, cx| {
                         let _ = root_for_move.update(cx, |root, cx| {
-                            root.update_tab_scroll(event.position.x.as_f32(), cx)
+                            root.update_tab_scroll(event.position.x.as_f32(), tab_vp_w, cx)
                         });
                     })
                     .on_mouse_up(MouseButton::Middle, move |_, _, cx| {
                         let _ = root_for_up.update(cx, |root, cx| root.end_tab_scroll(cx));
                     })
+                    // Record actual `#tab-viewport` width for accurate scroll and fade bounds.
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, _, _| {
+                                let w = bounds.size.width.as_f32();
+                                if w > 1.0 {
+                                    vp_width_ref.set(w);
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .child(
                         div()
                             .id("tab-strip")
                             .absolute()
-                            .left(px(-self
-                                .root
-                                .upgrade()
-                                .map(|r| r.read(cx).tab_scroll_offset)
-                                .unwrap_or(0.)))
+                            .left(px(-scroll_offset))
                             .top(px(0.))
                             .h_full()
                             .flex()
@@ -811,12 +941,41 @@ impl gpui::RenderOnce for TabBar {
                                 let is_active = i == self.active;
                                 let is_hovered = self.hovered == Some(tab_id);
                                 let is_dirty = self.dirty.contains(&tab_id);
-                                // (dividers between tabs removed; all tabs now carry their own border)
-                                // Constant geometry in both states: the outer shell always
-                                // carries side borders, the inner row always carries the
-                                // bottom border — only colors change. Inactive sides are
-                                // transparent and the active bottom edge is manuscript-toned,
-                                // so switching tabs never moves anything by a pixel.
+                                let is_dragging = tab_reorder
+                                    .is_some_and(|d| d.active && d.tab_id == tab_id);
+                                let is_pressed = tab_reorder
+                                    .is_some_and(|d| d.tab_id == tab_id);
+                                let visual_dx = if is_dragging {
+                                    tab_reorder.map(|d| d.offset_x).unwrap_or(0.0)
+                                } else {
+                                    tab_slide_offsets.get(&tab_id).copied().unwrap_or(0.0)
+                                };
+                                // Strict z-index bands so each tab's background completely
+                                // hides any tab underneath it (including text & dirty dot),
+                                // while keeping dragged tabs strictly below the edge fades:
+                                //   inactive:       10..499
+                                //   active:         500..503
+                                //   dragged:        600..603 (above active, below fades!)
+                                //   edge fades:     700 (60% drag-gap blocker: 710)
+                                //   solid drag gap: 750
+                                //   window ctrls:   800
+                                let base_z = if is_dragging {
+                                    600
+                                } else if is_active {
+                                    500
+                                } else {
+                                    10 + (self.tabs.len() - i).min(120) * 4
+                                };
+                                let tab_bg = if is_active {
+                                    t.bg_canvas
+                                } else if is_pressed {
+                                    t.bg_active
+                                } else if is_hovered {
+                                    t.bg_hover
+                                } else {
+                                    t.bg_sunken
+                                };
+                                let widths_ref = tab_widths.clone();
                                 div()
                                     .id(format!("tab-{tab_id}"))
                                     .group(format!("tab-{}", tab_id))
@@ -833,14 +992,22 @@ impl gpui::RenderOnce for TabBar {
                                     .rounded_tl(px(FOLDER_RADIUS))
                                     .rounded_tr(px(FOLDER_RADIUS))
                                     .relative()
+                                    .left(px(visual_dx))
                                     .bg(rgba(0x00000000))
-                                    .hover(|s| {
-                                        if is_active {
-                                            s
-                                        } else {
-                                            s.bg(rgba(t.bg_hover))
-                                        }
-                                    })
+                                    // Record actual variable tab width for scroll & reorder math.
+                                    .child(
+                                        canvas(
+                                            |_, _, _| {},
+                                            move |bounds, _, _, _| {
+                                                let w = bounds.size.width.as_f32();
+                                                if w > 1.0 {
+                                                    widths_ref.borrow_mut().insert(tab_id, w);
+                                                }
+                                            },
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
                                     .on_hover({
                                         let root = root.clone();
                                         move |hovered, _, cx| {
@@ -853,37 +1020,24 @@ impl gpui::RenderOnce for TabBar {
                                             });
                                         }
                                     })
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                        let _ = root
-                                            .update(cx, |root, cx| root.activate_tab(tab_id, cx));
+                                    .on_mouse_down(MouseButton::Left, move |ev: &gpui::MouseDownEvent, _, cx| {
+                                        let _ = root.update(cx, |root, cx| {
+                                            root.begin_tab_reorder(tab_id, ev.position.x.as_f32(), cx);
+                                        });
+                                        cx.stop_propagation();
                                     })
-                                    .when(!is_active, |tab| {
-                                        // Inactive tabs get a solid bg-tertiary folder shape so
-                                        // they are not transparent.
-                                        let p = self.tabs.len() - i;
-                                        tab.child(deferred(folder_tab_shape(t.bg_sunken)).with_priority(p))
-                                    })
-                                    .when(is_hovered && !is_active, |tab| {
-                                        let p = self.tabs.len() - i;
-                                        tab.child(deferred(folder_tab_shape(t.bg_hover)).with_priority(p))
-                                    })
-                                    .when(!is_active, |tab| {
-                                        // Outline painted last so it stays visible on hover.
-                                        let p = self.tabs.len() - i;
-                                        tab.child(deferred(folder_tab_outline(t.border_subtle, i == 0, false)).with_priority(p))
-                                    })
-                                    .when(is_active, |tab| {
-                                        // Deferred active-tab painting keeps its convex corners
-                                        // above every other tab regardless of position.
-                                        tab.child(
-                                            deferred(folder_tab_shape(t.bg_canvas))
-                                                .with_priority(1000),
-                                        )
-                                        .child(
-                                            deferred(folder_tab_outline(t.border_subtle, true, true))
-                                                .with_priority(1000),
-                                        )
-                                    })
+                                    .child(
+                                        deferred(folder_tab_shape(tab_bg))
+                                            .with_priority(base_z),
+                                    )
+                                    .child(
+                                        deferred(folder_tab_outline(
+                                            t.border_subtle,
+                                            is_active || is_dragging || i == 0,
+                                            is_active,
+                                        ))
+                                        .with_priority(base_z + 1),
+                                    )
                                     .child(deferred(
                                         div()
                                             .absolute()
@@ -902,7 +1056,7 @@ impl gpui::RenderOnce for TabBar {
                                                     .bg(rgba(t.text_secondary))
                                                     .opacity(if is_dirty && !is_hovered { 1.0 } else { 0.0 }),
                                             ),
-                                    ).with_priority(10000))
+                                    ).with_priority(base_z + 3))
                                     .child(
                                         deferred(
                                             div()
@@ -1043,59 +1197,158 @@ impl gpui::RenderOnce for TabBar {
                                                     )
                                             }),
                                             )
-                                            .with_priority(2000),
+                                            .with_priority(base_z + 2),
                                     )
                             }))
                     )
-                    // Smooth right-edge gradient fade over overflowing tabs:
-                    // background fades gently over 48px while the 1px bottom
-                    // border fades in much tighter (16px) right before the
-                    // window controls.
+                    // Smooth left-edge gradient fade when scrolled past the first tab
+                    // or when a dragged tab enters the left edge.
+                    .when(show_left_fade, |vp| {
+                        vp.child(
+                            deferred(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(px(LEFT_FADE_W))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom(px(1.))
+                                            .left_0()
+                                            .right_0()
+                                            .bg(gpui::linear_gradient(
+                                                90.0,
+                                                gpui::linear_color_stop(rgba(t.bg_sunken), 0.0),
+                                                gpui::linear_color_stop(
+                                                    rgba(t.bg_sunken & 0xffffff00),
+                                                    1.0,
+                                                ),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .right_0()
+                                            .bottom_0()
+                                            .h(px(1.))
+                                            .bg(gpui::linear_gradient(
+                                                90.0,
+                                                gpui::linear_color_stop(rgba(t.border_subtle), 0.0),
+                                                gpui::linear_color_stop(
+                                                    rgba(t.border_subtle & 0xffffff00),
+                                                    1.0,
+                                                ),
+                                            )),
+                                    ),
+                            )
+                            .with_priority(700),
+                        )
+                    })
+                    // Smooth right-edge gradient fade over overflowing / dragged tabs.
+                    // Painted above dragged tabs (700 > 603). The right 60% adjacent
+                    // to the drag gap acts as part of the window drag gap and blocks
+                    // clicks/hover on tabs underneath.
+                    .when(show_right_fade, |vp| {
+                        vp.child(
+                            deferred(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right_0()
+                                    .w(px(RIGHT_FADE_W))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom(px(1.))
+                                            .left_0()
+                                            .right_0()
+                                            .bg(gpui::linear_gradient(
+                                                90.0,
+                                                gpui::linear_color_stop(
+                                                    rgba(t.bg_sunken & 0xffffff00),
+                                                    0.0,
+                                                ),
+                                                gpui::linear_color_stop(rgba(t.bg_sunken), 1.0),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .right_0()
+                                            .bottom_0()
+                                            .h(px(1.))
+                                            .bg(gpui::linear_gradient(
+                                                90.0,
+                                                gpui::linear_color_stop(
+                                                    rgba(t.border_subtle & 0xffffff00),
+                                                    0.0,
+                                                ),
+                                                gpui::linear_color_stop(
+                                                    rgba(t.border_subtle),
+                                                    1.0,
+                                                ),
+                                            )),
+                                    ),
+                            )
+                            .with_priority(700),
+                        )
+                        .child(
+                            deferred(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right_0()
+                                    .w(px(RIGHT_FADE_DRAG_W))
+                                    // Outer occluder blocks hover/clicks on tabs underneath;
+                                    // inner child sits above it in hit-test order so Windows
+                                    // WM_NCHITTEST hits WindowControlArea::Drag (HTCAPTION).
+                                    .occlude()
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .window_control_area(WindowControlArea::Drag),
+                                    ),
+                            )
+                            .with_priority(710),
+                        )
+                    }),
+            )
+            // Reserved opaque window-drag zone between the tab strip and the
+            // window controls, painted above all deferred tab layers so
+            // overflowing tabs are completely masked underneath it.
+            .child(
+                div()
+                    .relative()
+                    .w(px(DRAG_GAP_W))
+                    .h_full()
+                    .flex_shrink_0()
+                    .window_control_area(WindowControlArea::Drag)
                     .child(
                         deferred(
                             div()
                                 .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .right_0()
-                                .w(px(48.))
+                                .inset_0()
+                                .occlude()
+                                .bg(rgba(t.bg_sunken))
+                                .border_b_1()
+                                .border_color(rgba(t.border_subtle))
                                 .child(
                                     div()
                                         .absolute()
-                                        .top_0()
-                                        .bottom(px(1.))
-                                        .left_0()
-                                        .right_0()
-                                        .bg(gpui::linear_gradient(
-                                            90.0,
-                                            gpui::linear_color_stop(
-                                                rgba(t.bg_sunken & 0xffffff00),
-                                                0.0,
-                                            ),
-                                            gpui::linear_color_stop(rgba(t.bg_sunken), 1.0),
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .right_0()
-                                        .bottom_0()
-                                        .w(px(28.))
-                                        .h(px(1.))
-                                        .bg(gpui::linear_gradient(
-                                            90.0,
-                                            gpui::linear_color_stop(
-                                                rgba(t.border_subtle & 0xffffff00),
-                                                0.0,
-                                            ),
-                                            gpui::linear_color_stop(
-                                                rgba(t.border_subtle),
-                                                1.0,
-                                            ),
-                                        )),
+                                        .inset_0()
+                                        .window_control_area(WindowControlArea::Drag),
                                 ),
                         )
-                        .with_priority(20000),
+                        .with_priority(750),
                     ),
             )
     }
@@ -1418,6 +1671,7 @@ impl gpui::RenderOnce for Toolbar {
         let mut bar = div()
             .id("toolbar")
             .relative()
+            .window_control_area(WindowControlArea::Drag)
             .ml(px(left_occ))
             .w(px(content_w))
             .h(px(TOOLBAR_HEIGHT))
@@ -1675,10 +1929,10 @@ impl gpui::RenderOnce for Toolbar {
                                 .rounded(px(7.))
                                 .border_1()
                                 .border_color(rgba(t.accent))
-                                .bg(rgba(t.accent))
+                                .bg(rgba(t.accent_subtle))
                                 .text_xs()
                                 .font_weight(WEIGHT_MEDIUM)
-                                .text_color(rgba(t.accent_text))
+                                .text_color(rgba(t.accent))
                                 .cursor_pointer()
                                 .hover(|s| s.opacity(0.9))
                                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -2147,10 +2401,8 @@ impl gpui::RenderOnce for Toolbar {
                     .justify_center()
                     .rounded(px(8.))
                     .cursor_pointer()
-                    .border_1()
-                    .border_color(rgba(if is_active { t.border_color } else { 0x00000000 }))
-                    .bg(rgba(if is_active { t.bg_hover } else { t.bg_canvas }))
-                    .hover(|s| s.bg(rgba(t.bg_hover)))
+                    .bg(rgba(if is_active { t.accent_subtle } else { t.bg_canvas }))
+                    .when(!is_active, |d| d.hover(|s| s.bg(rgba(t.bg_hover))))
                     .on_hover(move |hovered, _, cx| {
                         let _ = root_hover.update(cx, |root, cx| {
                             let next = if *hovered && root.markdown_mode != mode {
@@ -2173,7 +2425,7 @@ impl gpui::RenderOnce for Toolbar {
                             .data(icon)
                             .w(px(17.))
                             .h(px(17.))
-                            .text_color(rgba(if is_active { t.text_primary } else { t.text_secondary })),
+                            .text_color(rgba(if is_active { t.accent } else { t.text_secondary })),
                     );
                 let mut wrap = div().relative().child(btn);
                 if !is_active {
@@ -2209,14 +2461,8 @@ impl gpui::RenderOnce for Toolbar {
                 .justify_center()
                 .rounded(px(8.))
                 .cursor_pointer()
-                .border_1()
-                .border_color(rgba(if svg_split {
-                    t.border_color
-                } else {
-                    0x00000000
-                }))
-                .bg(rgba(if svg_split { t.bg_hover } else { t.bg_canvas }))
-                .hover(|s| s.bg(rgba(t.bg_hover)))
+                .bg(rgba(if svg_split { t.accent_subtle } else { t.bg_canvas }))
+                .when(!svg_split, |d| d.hover(|s| s.bg(rgba(t.bg_hover))))
                 .on_hover(move |hovered, _, cx| {
                     let _ = root_hover.update(cx, |root, cx| {
                         let next = if *hovered && !root.svg_split_view {
@@ -2240,7 +2486,7 @@ impl gpui::RenderOnce for Toolbar {
                         .w(px(17.))
                         .h(px(17.))
                         .text_color(rgba(if svg_split {
-                            t.text_primary
+                            t.accent
                         } else {
                             t.text_secondary
                         })),
@@ -2653,7 +2899,7 @@ fn ink_settings_popup(
             .bg(rgba(t.bg_canvas))
             .border_1()
             .border_color(rgba(t.border_color))
-            .rounded(px(10.))
+            .rounded(px(12.))
             .shadow(vec![t.shadow_lg()])
             .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
             .child(preview_panel)
@@ -2725,9 +2971,55 @@ pub struct SidebarBottomBar {
 impl gpui::RenderOnce for SidebarBottomBar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
         let t = *crate::theme::active(cx);
-        let pdf_active = self.root.upgrade().is_some_and(|root| root.read(cx).panel_visible(PanelKind::PdfPages));
-        let is_pdf = self.root.upgrade().is_some_and(|root| root.read(cx).active_is_pdf());
-        let root = self.root.clone();
+        let (files_active, pdf_active, is_pdf) = self
+            .root
+            .upgrade()
+            .map(|r| {
+                let s = r.read(cx);
+                (
+                    s.panel_visible(PanelKind::Files),
+                    s.panel_visible(PanelKind::PdfPages),
+                    s.active_is_pdf(),
+                )
+            })
+            .unwrap_or((false, false, false));
+
+        let panel_btn = |id: &'static str,
+                         icon: &'static [u8],
+                         active: bool,
+                         kind: PanelKind| {
+            let root = self.root.clone();
+            div()
+                .id(id)
+                .w(px(19.))
+                .h(px(19.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .bg(rgba(if active {
+                    t.accent_subtle
+                } else {
+                    0x00000000
+                }))
+                .when(!active, |btn| btn.hover(|s| s.bg(rgba(t.bg_hover))))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let _ = root.update(cx, |root, cx| root.select_sidebar_panel(kind, cx));
+                    cx.stop_propagation();
+                })
+                .child(
+                    svg()
+                        .data(icon)
+                        .w(px(18.))
+                        .h(px(18.))
+                        .text_color(rgba(if active {
+                            t.accent
+                        } else {
+                            t.text_secondary
+                        })),
+                )
+        };
 
         div()
             .id("sidebar-bottom-bar")
@@ -2736,27 +3028,24 @@ impl gpui::RenderOnce for SidebarBottomBar {
             .flex()
             .flex_row()
             .items_center()
+            .gap(px(4.))
             .px(px(6.))
             .bg(rgba(t.bg_sunken))
             .border_t_1()
             .border_color(rgba(t.border_subtle))
-            .when(is_pdf, |bar| bar.child(
-                div()
-                    .id("sidebar-pdf-toggle")
-                    .w(px(24.))
-                    .h(px(24.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .when(pdf_active, |button| button.bg(rgba(t.bg_elevated)))
-                    .hover(|button| button.bg(rgba(t.bg_elevated)))
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        let _ = root.update(cx, |root, cx| root.toggle_panel(PanelKind::PdfPages, cx));
-                        cx.stop_propagation();
-                    })
-                    .child(svg().data(ICON_PDF).w(px(15.)).h(px(15.)).text_color(rgba(t.text_secondary))),
+            .child(panel_btn(
+                "sidebar-files-toggle",
+                ICON_FILES,
+                files_active,
+                PanelKind::Files,
             ))
+            .when(is_pdf, |bar| {
+                bar.child(panel_btn(
+                    "sidebar-pdf-toggle",
+                    ICON_PDF,
+                    pdf_active,
+                    PanelKind::PdfPages,
+                ))
+            })
     }
 }

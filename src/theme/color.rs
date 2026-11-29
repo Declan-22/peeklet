@@ -37,9 +37,14 @@ pub struct Palette {
     pub text_faint: u32,
 
     // Accent & selection
+    /// Quiet tinted accent for active button backgrounds and soft highlights.
+    pub accent_subtle: u32,
+    /// Soft pastel accent fill for checked todo boxes and filled pills.
+    pub accent_fill: u32,
+    /// Main readable accent for syntax highlighting, links, and indicators.
     pub accent: u32,
-    /// High-contrast foreground for text/icons rendered on top of `accent`.
-    pub accent_text: u32,
+    /// Deep high-contrast accent ink (e.g. checkmark inside `accent_fill`).
+    pub accent_strong: u32,
     pub selection: u32,
 
     // Status
@@ -85,8 +90,10 @@ pub const LIGHT: Palette = {
         text_muted: N10,
         text_faint: N9,
 
-        accent: 0xa9d0fbff,      // oklch(0.844 0.073 251) — #A9D0FB
-        accent_text: 0x071c47ff, // oklch(0.241 0.085 262) — #071C47
+        accent_subtle: 0xe6effbff, // oklch(0.945 0.022 252) — #E6EFFB (quiet tint bg)
+        accent_fill: 0xa9d0fbff,   // oklch(0.844 0.073 251) — #A9D0FB (pastel fill)
+        accent: 0x3b76c4ff,        // oklch(0.560 0.130 255) — #3B76C4 (main readable accent)
+        accent_strong: 0x071c47ff, // oklch(0.241 0.085 262) — #071C47 (deep accent ink)
         selection: 0xa9d0fb55,
 
         success: 0x5d8758ff, // oklch(0.580 0.085 142)
@@ -131,8 +138,10 @@ pub const DARK: Palette = {
         text_muted: N10,
         text_faint: N9,
 
-        accent: 0x8fbff3ff,      // oklch(0.790 0.090 251)
-        accent_text: 0x03163aff, // oklch(0.210 0.075 261)
+        accent_subtle: 0x1f2a38ff, // oklch(0.275 0.032 252) — #1F2A38 (quiet tint bg)
+        accent_fill: 0x8fbff3ff,   // oklch(0.790 0.090 251) — #8FBFF3 (pastel fill)
+        accent: 0x74a9ebff,        // oklch(0.720 0.115 253) — #74A9EB (main readable accent)
+        accent_strong: 0x03163aff, // oklch(0.210 0.075 261) — #03163A (deep accent ink)
         selection: 0x8fbff338,
 
         success: 0x86b281ff, // oklch(0.720 0.085 142)

@@ -6,18 +6,30 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, CursorStyle, FontWeight, ImageSource, MouseButton,
-    MouseDownEvent, MouseExitEvent, MouseUpEvent, ObjectFit, ScrollWheelEvent, WeakEntity, Window,
-    div, img, prelude::*, px, rgba, svg,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ScrollWheelEvent,
+    WeakEntity, Window, canvas, div, img, prelude::*, px, rgba, svg,
 };
 
 use super::chrome::{TOOLBAR_HEIGHT, TOP_BAR_HEIGHT};
 use super::ink::{self, InkStroke};
 use super::media_io::{
-    InkRenderCache, MAX_CACHED_INK_VERTICES, build_ink_groups, copy_image_to_system_clipboard,
-    crop_and_bake_image, file_name_of, fill_ink_groups, image_crop_bounds, load_image_asset,
-    load_pdf_assets, save_image_copy_as,
+    InkRenderCache, MAX_CACHED_INK_VERTICES, PdfDocState, PdfTextSpan, build_ink_groups,
+    copy_image_to_system_clipboard, crop_and_bake_image, file_name_of, fill_ink_groups,
+    image_crop_bounds, load_image_asset, load_pdf_summary, render_pdf_page, render_pdf_thumbnail,
+    save_image_copy_as,
 };
 use super::root::RootView;
+
+#[derive(Clone, Debug)]
+pub(super) struct PdfSelection {
+    pub path: String,
+    pub page: usize,
+    /// Anchor `(norm_x, norm_y)` in `[0..1]` page coordinates.
+    pub anchor: (f32, f32),
+    /// Active drag head `(norm_x, norm_y)` in `[0..1]` page coordinates.
+    pub head: (f32, f32),
+    pub dragging: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum CropHandle {
@@ -34,7 +46,7 @@ pub(super) enum CropHandle {
 
 const ICON_COPY_IMAGE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
-	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.9">
 		<path d="M7.5 14.5c0-3.3 0-4.95 1.025-5.975S11.2 7.5 14.5 7.5s4.95 0 5.975 1.025S21.5 11.2 21.5 14.5s0 4.95-1.025 5.975S17.8 21.5 14.5 21.5s-4.95 0-5.975-1.025S7.5 17.8 7.5 14.5" />
 		<path d="M7.5 16.5c-1.396 0-2.095 0-2.656-.196a3.5 3.5 0 0 1-2.148-2.148C2.5 13.595 2.5 12.896 2.5 11.5v-2c0-3.3 0-4.95 1.025-5.975S6.2 2.5 9.5 2.5h2c1.396 0 2.095 0 2.656.196a3.5 3.5 0 0 1 2.148 2.148c.196.561.196 1.26.196 2.656" />
 	</g>
@@ -42,30 +54,215 @@ const ICON_COPY_IMAGE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width
 
 const ICON_SAVE_COPY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
-	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.9">
 		<path d="m3 16l4.47-4.47a1.81 1.81 0 0 1 2.56 0L14 15.5m1.5 1.5L14 15.5m7 .5l-2.47-2.47a1.81 1.81 0 0 0-2.56 0L14 15.5" />
 		<path d="M21.5 12c0 4.23 0 6.345-1.198 7.747q-.256.3-.555.555C18.345 21.5 16.23 21.5 12 21.5s-6.345 0-7.747-1.198q-.256-.3-.555-.555C2.5 18.345 2.5 16.23 2.5 12s0-6.345 1.198-7.747q.256-.3.555-.555C5.655 2.5 7.77 2.5 12 2.5h1.5" />
 		<path d="M21.5 6.5c-.59.607-2.16 3-3 3s-2.41-2.393-3-3m3 2.5V2.5" />
 	</g>
 </svg>"#;
 
+/// Compute the selected `(highlight_x0, highlight_x1, selected_substring)` for a
+/// single `PdfTextSpan` given normalized selection endpoints `(anchor, head)`.
+fn pdf_span_selection_slice<'a>(
+    span: &'a PdfTextSpan,
+    anchor: (f32, f32),
+    head: (f32, f32),
+) -> Option<(f32, f32, &'a str)> {
+    let span_mid_y = (span.y0 + span.y1) * 0.5;
+    let span_h = (span.y1 - span.y0).max(0.006);
+    let line_tol = span_h * 0.55;
+
+    // Order selection endpoints in reading order (top-to-bottom, then left-to-right).
+    let (start, end) = if (anchor.1 - head.1).abs() <= line_tol {
+        if anchor.0 <= head.0 {
+            (anchor, head)
+        } else {
+            (head, anchor)
+        }
+    } else if anchor.1 < head.1 {
+        (anchor, head)
+    } else {
+        (head, anchor)
+    };
+
+    if span_mid_y < start.1 - line_tol || span_mid_y > end.1 + line_tol {
+        return None;
+    }
+
+    let on_start_line = (span_mid_y - start.1).abs() <= line_tol;
+    let on_end_line = (span_mid_y - end.1).abs() <= line_tol;
+
+    let sel_x0 = if on_start_line {
+        start.0.max(span.x0)
+    } else {
+        span.x0
+    };
+    let sel_x1 = if on_end_line {
+        end.0.min(span.x1)
+    } else {
+        span.x1
+    };
+
+    if sel_x1 <= sel_x0 + 0.0005 {
+        return None;
+    }
+
+    let span_w = (span.x1 - span.x0).max(0.0001);
+    let chars: Vec<(usize, char)> = span.text.char_indices().collect();
+    let n = chars.len();
+    if n == 0 {
+        return None;
+    }
+    let frac0 = ((sel_x0 - span.x0) / span_w).clamp(0.0, 1.0);
+    let frac1 = ((sel_x1 - span.x0) / span_w).clamp(0.0, 1.0);
+    let c0 = (frac0 * n as f32).floor() as usize;
+    let c1 = (frac1 * n as f32).ceil() as usize;
+    let c0 = c0.min(n);
+    let c1 = c1.min(n);
+    if c0 >= c1 {
+        return None;
+    }
+    let b0 = chars[c0].0;
+    let b1 = if c1 >= n { span.text.len() } else { chars[c1].0 };
+    let hx0 = span.x0 + (c0 as f32 / n as f32) * span_w;
+    let hx1 = span.x0 + (c1 as f32 / n as f32) * span_w;
+    Some((hx0, hx1, &span.text[b0..b1]))
+}
+
+const PDF_TOP_PAD: f32 = 20.0;
+const PDF_BOTTOM_PAD: f32 = 28.0;
+const PDF_PAGE_GAP: f32 = 16.0;
+
+/// Compute `(y_top, disp_w, disp_h)` for each PDF page and the total scrollable height.
+pub(super) fn pdf_page_layout(page_sizes: &[(f32, f32)], avail_w: f32) -> (Vec<(f32, f32, f32)>, f32) {
+    let mut out = Vec::with_capacity(page_sizes.len());
+    let mut y = PDF_TOP_PAD;
+    for &(pt_w, pt_h) in page_sizes {
+        let aspect = pt_w.max(1.0) / pt_h.max(1.0);
+        let disp_w = avail_w;
+        let disp_h = disp_w / aspect;
+        out.push((y, disp_w, disp_h));
+        y += disp_h + PDF_PAGE_GAP;
+    }
+    let total_h = if page_sizes.is_empty() {
+        0.0
+    } else {
+        y - PDF_PAGE_GAP + PDF_BOTTOM_PAD
+    };
+    (out, total_h)
+}
+
 impl RootView {
+    pub(super) fn pdf_selected_text(&self) -> Option<String> {
+        let sel = self.pdf_selection.as_ref()?;
+        let doc = self.pdf_docs.get(&sel.path)?;
+        let spans = doc.page_texts.get(sel.page)?;
+        let mut out = String::new();
+        let mut last_y: Option<f32> = None;
+        for span in spans {
+            if let Some((_, _, text)) = pdf_span_selection_slice(span, sel.anchor, sel.head) {
+                if !out.is_empty() {
+                    let mid_y = (span.y0 + span.y1) * 0.5;
+                    let line_h = (span.y1 - span.y0).max(0.008);
+                    if last_y.is_some_and(|py| (mid_y - py).abs() > line_h * 0.7) {
+                        out.push('\n');
+                    } else if !out.ends_with(' ') && !text.starts_with(' ') {
+                        out.push(' ');
+                    }
+                }
+                out.push_str(text);
+                last_y = Some((span.y0 + span.y1) * 0.5);
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    pub(super) fn pdf_select_all(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.path.clone())
+        else {
+            return;
+        };
+        let page = self
+            .pdf_docs
+            .get(&path)
+            .map(|d| d.active_page)
+            .unwrap_or(0);
+        self.pdf_selection = Some(PdfSelection {
+            path,
+            page,
+            anchor: (0.0, 0.0),
+            head: (1.0, 1.0),
+            dragging: false,
+        });
+        cx.notify();
+    }
+
+    /// Jump the virtualized PDF viewport directly to `page_idx` (0-based).
+    pub(crate) fn jump_to_pdf_page(
+        &mut self,
+        page_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.path.clone())
+        else {
+            return;
+        };
+        let (left_occ, right_occ) = self.dock_occupancy();
+        let view_w = window.viewport_size().width.as_f32().max(1.0);
+        let view_h = Self::viewport_h(window).max(1.0);
+        let avail_w = (view_w - left_occ - right_occ - 64.0).clamp(200.0, 920.0);
+        if let Some(doc) = self.pdf_docs.get_mut(&path) {
+            let (layout, total_h) = pdf_page_layout(&doc.page_sizes, avail_w);
+            if let Some(&(y_top, _, _)) = layout.get(page_idx) {
+                let max_scroll = (total_h - view_h).max(0.0);
+                doc.scroll_offset = (y_top - PDF_TOP_PAD).clamp(0.0, max_scroll);
+                doc.active_page = page_idx;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Fast initial PDF load (~20ms): parses metadata, page dimensions, and
+    /// positioned text spans without eagerly rasterizing all pages into RAM.
     pub(super) fn start_pdf_load(&mut self, path: &str, cx: &mut Context<Self>) {
-        if self.pdf_loading.contains(path) || self.pdf_assets.contains_key(path) {
+        if self.pdf_loading.contains(path) || self.pdf_docs.contains_key(path) {
             return;
         }
         let key = path.to_string();
         self.pdf_loading.insert(key.clone());
         cx.spawn(async move |this, cx| {
             let load_key = key.clone();
-            let loaded = cx
+            let summary = cx
                 .background_executor()
-                .spawn(async move { load_pdf_assets(&load_key) })
+                .spawn(async move { load_pdf_summary(&load_key) })
                 .await;
             let _ = this.update(cx, |root, cx| {
                 root.pdf_loading.remove(&key);
-                if let Some(loaded) = loaded {
-                    root.pdf_assets.insert(key.clone(), loaded.pages);
+                if let Some(summary) = summary {
+                    let page_count = summary.page_sizes.len();
+                    root.pdf_docs.insert(
+                        key.clone(),
+                        PdfDocState {
+                            meta: summary.meta,
+                            bytes: summary.bytes,
+                            page_sizes: summary.page_sizes,
+                            pages: std::collections::HashMap::new(),
+                            pending_pages: std::collections::HashSet::new(),
+                            thumbnails: vec![None; page_count],
+                            thumbs_loading: false,
+                            page_texts: summary.page_texts,
+                            scroll_offset: 0.0,
+                            active_page: 0,
+                            evicted_images: Vec::new(),
+                        },
+                    );
                 } else {
                     root.pdf_load_errors.insert(key.clone());
                 }
@@ -75,26 +272,176 @@ impl RootView {
         .detach();
     }
 
+    /// Virtualized page cache manager: keeps only a bounded window of full-res
+    /// pages around `[vis_start..vis_end)` in memory, evicting off-screen pages
+    /// and rasterizing missing visible/buffer pages on demand.
+    fn ensure_pdf_window_rendered(
+        &mut self,
+        path: &str,
+        vis_start: usize,
+        vis_end: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.pdf_docs.get_mut(path) else {
+            return;
+        };
+        let total = doc.page_sizes.len();
+        if total == 0 {
+            return;
+        }
+        let keep_start = vis_start.saturating_sub(2);
+        let keep_end = (vis_end + 2).min(total);
+
+        // Evict full-res pages outside the active window to keep RAM/VRAM bounded.
+        let to_evict: Vec<usize> = doc
+            .pages
+            .keys()
+            .copied()
+            .filter(|&idx| idx < keep_start || idx >= keep_end)
+            .collect();
+        for idx in to_evict {
+            if let Some(removed) = doc.pages.remove(&idx) {
+                doc.evicted_images.push(removed.image);
+            }
+        }
+
+        // Queue visible pages first, then buffer pages.
+        let mut needed: Vec<usize> = Vec::new();
+        for idx in vis_start..vis_end.min(total) {
+            if !doc.pages.contains_key(&idx) && doc.pending_pages.insert(idx) {
+                needed.push(idx);
+            }
+        }
+        for idx in keep_start..keep_end {
+            if (idx < vis_start || idx >= vis_end)
+                && !doc.pages.contains_key(&idx)
+                && doc.pending_pages.insert(idx)
+            {
+                needed.push(idx);
+            }
+        }
+        if needed.is_empty() {
+            return;
+        }
+
+        let bytes = doc.bytes.clone();
+        let key = path.to_string();
+        cx.spawn(async move |this, cx| {
+            for page_idx in needed {
+                let b_clone = bytes.clone();
+                let rendered = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let pdf = hayro::hayro_syntax::Pdf::new(b_clone).ok()?;
+                        let cache = hayro::RenderCache::new();
+                        render_pdf_page(&pdf, &cache, page_idx)
+                    })
+                    .await;
+                let ok = this
+                    .update(cx, |root, cx| {
+                        if let Some(doc) = root.pdf_docs.get_mut(&key) {
+                            doc.pending_pages.remove(&page_idx);
+                            if let Some(page_img) = rendered {
+                                doc.pages.insert(page_idx, page_img);
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Lazily stream lightweight (`<= 240px`) sidebar thumbnails when the
+    /// `PdfPages` sidebar panel is open.
+    fn ensure_pdf_thumbnails_loading(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(doc) = self.pdf_docs.get_mut(path) else {
+            return;
+        };
+        if doc.thumbs_loading || doc.thumbnails.iter().all(|t| t.is_some()) {
+            return;
+        }
+        doc.thumbs_loading = true;
+        let bytes = doc.bytes.clone();
+        let count = doc.thumbnails.len();
+        let key = path.to_string();
+        cx.spawn(async move |this, cx| {
+            for page_idx in 0..count {
+                let should_render = this
+                    .update(cx, |root, _| {
+                        let open = root.tabs.iter().any(|t| t.path.as_deref() == Some(key.as_str()));
+                        let missing = root
+                            .pdf_docs
+                            .get(&key)
+                            .and_then(|d| d.thumbnails.get(page_idx))
+                            .is_some_and(|t| t.is_none());
+                        open && missing
+                    })
+                    .unwrap_or(false);
+                if !should_render {
+                    continue;
+                }
+                let b_clone = bytes.clone();
+                let thumb = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let pdf = hayro::hayro_syntax::Pdf::new(b_clone).ok()?;
+                        let cache = hayro::RenderCache::new();
+                        render_pdf_thumbnail(&pdf, &cache, page_idx)
+                    })
+                    .await;
+                if let Some(t_img) = thumb {
+                    let ok = this
+                        .update(cx, |root, cx| {
+                            if let Some(doc) = root.pdf_docs.get_mut(&key) {
+                                if page_idx < doc.thumbnails.len() {
+                                    doc.thumbnails[page_idx] = Some(t_img);
+                                }
+                            }
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+            let _ = this.update(cx, |root, _| {
+                if let Some(doc) = root.pdf_docs.get_mut(&key) {
+                    doc.thumbs_loading = false;
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn render_pdf_preview(
         &mut self,
         path: &str,
-        _root: WeakEntity<RootView>,
+        root: WeakEntity<RootView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = *crate::theme::active(cx);
+        let (left_occ, right_occ) = self.dock_occupancy();
         if !self.pdf_loading.contains(path)
-            && !self.pdf_assets.contains_key(path)
+            && !self.pdf_docs.contains_key(path)
             && !self.pdf_load_errors.contains(path)
         {
             self.start_pdf_load(path, cx);
         }
-        let Some(pages) = self.pdf_assets.get(path) else {
+        if !self.pdf_docs.contains_key(path) {
             return div()
                 .id("pdf-preview")
                 .w_full()
                 .flex_1()
                 .min_h(px(0.))
+                .pl(px(left_occ))
+                .pr(px(right_occ))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -107,35 +454,227 @@ impl RootView {
                     },
                 ))
                 .into_any_element();
-        };
+        }
+
+        // Release GPU textures for any pages evicted during virtualization.
+        if let Some(doc) = self.pdf_docs.get_mut(path) {
+            for img in doc.evicted_images.drain(..) {
+                let _ = window.drop_image(img);
+            }
+        }
+
         let view_w = window.viewport_size().width.as_f32().max(1.0);
-        let max_w = (view_w - self.dock_occupancy().0 - 48.0).max(120.0);
-        let children = pages.iter().enumerate().map(|(index, page)| {
-            let scale = (max_w / page.width as f32).min(1.0);
-            div()
-                .id(format!("pdf-page-{index}"))
-                .w(px(page.width as f32 * scale))
-                .h(px(page.height as f32 * scale))
-                .bg(rgba(0xffffffff))
-                .child(
-                    img(ImageSource::from(page.image.clone()))
-                        .size_full()
-                        .object_fit(ObjectFit::Fill),
-                )
-        });
+        let view_h = Self::viewport_h(window).max(1.0);
+        let content_w = (view_w - left_occ - right_occ).max(200.0);
+        let avail_w = (content_w - 64.0).clamp(200.0, 920.0);
+
+        // Compute page vertical layout, clamp scroll offset, find visible window & active page.
+        let (layout, total_h, scroll_offset, vis_start, vis_end) = {
+            let doc = self.pdf_docs.get_mut(path).unwrap();
+            let (layout, total_h) = pdf_page_layout(&doc.page_sizes, avail_w);
+            let max_scroll = (total_h - view_h).max(0.0);
+            doc.scroll_offset = doc.scroll_offset.clamp(0.0, max_scroll);
+            let offset = doc.scroll_offset;
+            let view_top = offset;
+            let view_bot = offset + view_h;
+            let view_mid = offset + view_h * 0.45;
+
+            let mut vis_start = layout.len();
+            let mut vis_end = 0usize;
+            let mut best_page = doc.active_page.min(layout.len().saturating_sub(1));
+            let mut best_dist = f32::MAX;
+            for (i, &(y_top, _, disp_h)) in layout.iter().enumerate() {
+                let y_bot = y_top + disp_h;
+                if y_bot >= view_top - 40.0 && y_top <= view_bot + 40.0 {
+                    vis_start = vis_start.min(i);
+                    vis_end = vis_end.max(i + 1);
+                }
+                let page_mid = y_top + disp_h * 0.5;
+                let dist = (page_mid - view_mid).abs();
+                if dist < best_dist {
+                    best_dist = dist;
+                    best_page = i;
+                }
+            }
+            if vis_start >= vis_end && !layout.is_empty() {
+                vis_start = best_page;
+                vis_end = (best_page + 1).min(layout.len());
+            }
+            doc.active_page = best_page;
+            (layout, total_h, offset, vis_start, vis_end)
+        };
+
+        // Trigger on-demand rendering only for visible + buffer pages, evicting off-screen pages.
+        self.ensure_pdf_window_rendered(path, vis_start, vis_end, cx);
+        if self.panel_visible(super::panels::PanelKind::PdfPages) {
+            self.ensure_pdf_thumbnails_loading(path, cx);
+        }
+
+        let doc = self.pdf_docs.get(path).unwrap();
+        let active_sel = self
+            .pdf_selection
+            .as_ref()
+            .filter(|s| s.path == path)
+            .cloned();
+        let path_owned = path.to_string();
+        let path_wheel = path_owned.clone();
+        let bounds_map = self.pdf_page_bounds.clone();
+        let max_scroll = (total_h - view_h).max(0.0);
+
+        // Mount ONLY the visible pages (virtualized), positioned at exact `(y_top - scroll_offset)`.
+        let mut visible_children: Vec<AnyElement> = Vec::with_capacity(vis_end.saturating_sub(vis_start));
+        for index in vis_start..vis_end {
+            let (y_top, disp_w, disp_h) = layout[index];
+            let rendered = doc.pages.get(&index);
+            let spans = doc.page_texts.get(index);
+
+            let mut sel_rects: Vec<AnyElement> = Vec::new();
+            if let (Some(sel), Some(page_spans)) = (&active_sel, spans) {
+                if sel.page == index {
+                    for span in page_spans {
+                        if let Some((hx0, hx1, _)) =
+                            pdf_span_selection_slice(span, sel.anchor, sel.head)
+                        {
+                            sel_rects.push(
+                                div()
+                                    .absolute()
+                                    .left(px(hx0 * disp_w))
+                                    .top(px(span.y0 * disp_h))
+                                    .w(px(((hx1 - hx0) * disp_w).max(2.0)))
+                                    .h(px(((span.y1 - span.y0) * disp_h).max(10.0)))
+                                    .rounded(px(2.))
+                                    .bg(rgba(t.selection))
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                }
+            }
+
+            let bounds_ref = bounds_map.clone();
+            let bounds_down = bounds_map.clone();
+            let bounds_move = bounds_map.clone();
+            let root_down = root.clone();
+            let root_move = root.clone();
+            let path_down = path_owned.clone();
+            let left_x = left_occ + ((content_w - disp_w) * 0.5).max(16.0);
+
+            visible_children.push(
+                div()
+                    .id(format!("pdf-page-{index}"))
+                    .absolute()
+                    .left(px(left_x))
+                    .top(px(y_top - scroll_offset))
+                    .w(px(disp_w))
+                    .h(px(disp_h))
+                    .rounded(px(4.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgba(t.border_color))
+                    .bg(rgba(0xffffffff))
+                    .cursor(CursorStyle::IBeam)
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, _, _| {
+                                bounds_ref.borrow_mut().insert(
+                                    index,
+                                    (
+                                        bounds.origin.x.as_f32(),
+                                        bounds.origin.y.as_f32(),
+                                        bounds.size.width.as_f32().max(1.0),
+                                        bounds.size.height.as_f32().max(1.0),
+                                    ),
+                                );
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .when_some(rendered, |d, page| {
+                        d.child(
+                            img(ImageSource::Render(page.image.clone()))
+                                .size_full()
+                                .rounded(px(3.))
+                                .object_fit(ObjectFit::Fill),
+                        )
+                    })
+                    .when(rendered.is_none(), |d| {
+                        d.flex().items_center().justify_center().child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(t.text_faint))
+                                .child(format!("Rendering page {}…", index + 1)),
+                        )
+                    })
+                    .children(sel_rects)
+                    .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+                        let pt = bounds_down.borrow().get(&index).copied();
+                        let _ = root_down.update(cx, |root, cx| {
+                            window.focus(&root.focus, cx);
+                            if let Some((bx, by, bw, bh)) = pt {
+                                let nx = ((ev.position.x.as_f32() - bx) / bw).clamp(0.0, 1.0);
+                                let ny = ((ev.position.y.as_f32() - by) / bh).clamp(0.0, 1.0);
+                                root.pdf_selection = Some(PdfSelection {
+                                    path: path_down.clone(),
+                                    page: index,
+                                    anchor: (nx, ny),
+                                    head: (nx, ny),
+                                    dragging: true,
+                                });
+                                cx.notify();
+                            }
+                        });
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_move(move |ev: &MouseMoveEvent, _, cx| {
+                        let pt = bounds_move.borrow().get(&index).copied();
+                        let _ = root_move.update(cx, |root, cx| {
+                            if let Some(sel) = &mut root.pdf_selection {
+                                if sel.dragging && sel.page == index {
+                                    if let Some((bx, by, bw, bh)) = pt {
+                                        sel.head = (
+                                            ((ev.position.x.as_f32() - bx) / bw).clamp(0.0, 1.0),
+                                            ((ev.position.y.as_f32() - by) / bh).clamp(0.0, 1.0),
+                                        );
+                                        cx.notify();
+                                    }
+                                }
+                            }
+                        });
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        let root_wheel = root.clone();
         div()
             .id("pdf-preview")
+            .relative()
             .w_full()
             .flex_1()
             .min_h(px(0.))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(16.))
-            .py(px(16.))
-            .overflow_y_scroll()
+            .overflow_hidden()
             .bg(rgba(t.bg_canvas))
-            .children(children)
+            .on_scroll_wheel(move |ev: &ScrollWheelEvent, _, cx| {
+                let dy = match ev.delta {
+                    gpui::ScrollDelta::Pixels(p) => p.y.as_f32(),
+                    gpui::ScrollDelta::Lines(p) => p.y * 48.0,
+                };
+                if dy.abs() > 0.01 {
+                    let _ = root_wheel.update(cx, |root, cx| {
+                        if let Some(doc) = root.pdf_docs.get_mut(&path_wheel) {
+                            let next = (doc.scroll_offset - dy).clamp(0.0, max_scroll);
+                            if (next - doc.scroll_offset).abs() > 0.01 {
+                                doc.scroll_offset = next;
+                                cx.notify();
+                            }
+                        }
+                    });
+                }
+                cx.stop_propagation();
+            })
+            .children(visible_children)
             .into_any_element()
     }
 
@@ -798,9 +1337,9 @@ impl RootView {
                 .rounded(px(8.))
                 .text_sm()
                 .font_weight(FontWeight(450.0))
-                .text_color(rgba(t.text_secondary))
+                .text_color(rgba(t.text_primary))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgba(t.bg_hover)).text_color(rgba(t.text_primary)))
+                .hover(|s| s.bg(rgba(t.bg_hover)))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     on_click(window, cx);
                     cx.stop_propagation();
@@ -811,7 +1350,7 @@ impl RootView {
                         .w(px(15.))
                         .h(px(15.))
                         .flex_shrink_0()
-                        .text_color(rgba(t.text_secondary)),
+                        .text_color(rgba(t.text_primary)),
                 )
                 .child(label)
         };
@@ -830,7 +1369,7 @@ impl RootView {
             .bg(rgba(t.bg_canvas))
             .border_1()
             .border_color(rgba(t.border_color))
-            .rounded(px(10.))
+            .rounded(px(12.))
             .shadow(vec![t.shadow_lg()])
             .opacity(progress)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1127,7 +1666,7 @@ impl RootView {
                         .w(px(ARM))
                         .h(px(THICK))
                         .rounded(px(1.))
-                        .bg(rgba(t.accent)),
+                        .bg(rgba(t.accent_fill)),
                 )
                 .child(
                     div()
@@ -1137,7 +1676,7 @@ impl RootView {
                         .w(px(THICK))
                         .h(px(ARM))
                         .rounded(px(1.))
-                        .bg(rgba(t.accent)),
+                        .bg(rgba(t.accent_fill)),
                 )
         };
 
@@ -1264,7 +1803,7 @@ impl RootView {
                                 .w_full()
                                 .h(px(THICK))
                                 .rounded(px(1.))
-                                .bg(rgba(t.accent)),
+                                .bg(rgba(t.accent_fill)),
                         ),
                 )
                 .child(
@@ -1285,7 +1824,7 @@ impl RootView {
                                 .w_full()
                                 .h(px(THICK))
                                 .rounded(px(1.))
-                                .bg(rgba(t.accent)),
+                                .bg(rgba(t.accent_fill)),
                         ),
                 )
                 .child(
@@ -1306,7 +1845,7 @@ impl RootView {
                                 .w(px(THICK))
                                 .h_full()
                                 .rounded(px(1.))
-                                .bg(rgba(t.accent)),
+                                .bg(rgba(t.accent_fill)),
                         ),
                 )
                 .child(
@@ -1327,7 +1866,7 @@ impl RootView {
                                 .w(px(THICK))
                                 .h_full()
                                 .rounded(px(1.))
-                                .bg(rgba(t.accent)),
+                                .bg(rgba(t.accent_fill)),
                         ),
                 )
                 // Live pixel width pill tucked inside the bottom edge of the crop box.

@@ -24,47 +24,496 @@ pub(super) struct LoadedImage {
     pub height: u32,
 }
 
-pub(super) struct LoadedPdf {
-    pub pages: Vec<LoadedImage>,
+#[derive(Clone, Debug, Default)]
+pub(super) struct PdfMetadata {
+    pub page_count: usize,
+    pub version: String,
+    pub title: Option<String>,
+    pub author: Option<String>,
 }
 
-pub(super) fn load_pdf_assets(path: &str) -> Option<LoadedPdf> {
-    let root = std::env::temp_dir().join(format!(
-        "peeklet-pdf-{}-{}",
-        std::process::id(),
-        path.bytes()
-            .fold(0u64, |hash, byte| hash.wrapping_mul(31).wrapping_add(byte as u64))
-    ));
-    let _ = std::fs::create_dir_all(&root);
-    let prefix = root.join("page");
-    let status = std::process::Command::new("pdftoppm")
-        .args(["-png", "-r", "120", "-f", "1", "-l", "64"])
-        .arg(path)
-        .arg(&prefix)
-        .status()
-        .ok()?;
-    if !status.success() {
-        let _ = std::fs::remove_dir_all(&root);
-        return None;
+/// A positioned text run on a PDF page, stored in normalized top-down `[0..1]`
+/// page coordinates so hit-testing and highlight overlays scale cleanly.
+#[derive(Clone, Debug)]
+pub(super) struct PdfTextSpan {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub text: String,
+}
+
+#[derive(Clone)]
+pub(super) struct RenderedPdfPage {
+    pub image: Arc<gpui::RenderImage>,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub(super) struct PdfDocState {
+    pub meta: PdfMetadata,
+    /// Shared raw PDF bytes for on-demand virtualized page rasterization.
+    pub bytes: Arc<Vec<u8>>,
+    /// Intrinsic `(width_pt, height_pt)` for each page.
+    pub page_sizes: Vec<(f32, f32)>,
+    /// Bounded window of full-resolution rendered pages around the current
+    /// viewport (off-screen pages are evicted to keep RAM low).
+    pub pages: std::collections::HashMap<usize, RenderedPdfPage>,
+    /// Page indices currently being rasterized on a background thread.
+    pub pending_pages: std::collections::HashSet<usize>,
+    /// Lightweight low-res (`<= 240px`) thumbnails for the sidebar panel.
+    pub thumbnails: Vec<Option<RenderedPdfPage>>,
+    /// Whether the background thumbnail streamer is currently running.
+    pub thumbs_loading: bool,
+    /// Positioned text spans per page for selection and copying.
+    pub page_texts: Vec<Vec<PdfTextSpan>>,
+    /// Vertical scroll offset (px) in the virtualized PDF viewport.
+    pub scroll_offset: f32,
+    /// Currently visible / selected page index (0-based).
+    pub active_page: usize,
+    /// Evicted GPU images queued for `window.drop_image(...)` on next paint.
+    pub evicted_images: Vec<Arc<gpui::RenderImage>>,
+}
+
+pub(super) struct PdfDocSummary {
+    pub meta: PdfMetadata,
+    pub page_sizes: Vec<(f32, f32)>,
+    pub page_texts: Vec<Vec<PdfTextSpan>>,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+fn lopdf_info_string(doc: &lopdf::Document, key: &[u8]) -> Option<String> {
+    let info_ref = doc.trailer.get(b"Info").ok()?;
+    let info_dict = match info_ref {
+        lopdf::Object::Reference(id) => doc.get_object(*id).ok()?.as_dict().ok()?,
+        lopdf::Object::Dictionary(dict) => dict,
+        _ => return None,
+    };
+    let obj = info_dict.get(key).ok()?;
+    let bytes = match obj {
+        lopdf::Object::String(b, _) => b.as_slice(),
+        _ => return None,
+    };
+    let s = if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    let trimmed = s.trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn obj_as_f32(obj: &lopdf::Object) -> Option<f32> {
+    match obj {
+        lopdf::Object::Real(v) => Some(*v),
+        lopdf::Object::Integer(v) => Some(*v as f32),
+        _ => None,
     }
-    let mut pages = Vec::new();
-    for page_number in 1..=64 {
-        let page_path = root.join(format!("page-{page_number}.png"));
-        let Ok(bytes) = std::fs::read(&page_path) else {
+}
+
+fn page_media_box(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> (f32, f32, f32, f32) {
+    let mut cur = Some(page_id);
+    let mut depth = 0;
+    while let Some(id) = cur {
+        if depth > 16 {
+            break;
+        }
+        depth += 1;
+        let Ok(dict) = doc.get_object(id).and_then(|o| o.as_dict()) else {
             break;
         };
-        let reader = image::ImageReader::new(Cursor::new(&bytes))
-            .with_guessed_format()
-            .ok()?;
-        let (width, height) = reader.into_dimensions().ok()?;
-        pages.push(LoadedImage {
-            image: Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes)),
-            width,
-            height,
-        });
+        if let Ok(arr) = dict.get(b"CropBox").or_else(|_| dict.get(b"MediaBox")) {
+            let resolved = match arr {
+                lopdf::Object::Reference(r) => doc.get_object(*r).ok(),
+                other => Some(other),
+            };
+            if let Some(lopdf::Object::Array(items)) = resolved {
+                if items.len() == 4 {
+                    if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                        obj_as_f32(&items[0]),
+                        obj_as_f32(&items[1]),
+                        obj_as_f32(&items[2]),
+                        obj_as_f32(&items[3]),
+                    ) {
+                        if (x1 - x0).abs() > 1.0 && (y1 - y0).abs() > 1.0 {
+                            return (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+                        }
+                    }
+                }
+            }
+        }
+        cur = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|p| p.as_reference().ok());
     }
-    let _ = std::fs::remove_dir_all(&root);
-    (!pages.is_empty()).then_some(LoadedPdf { pages })
+    (0.0, 0.0, 612.0, 792.0)
+}
+
+fn mat_mul(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    [
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4],
+        a[1] * b[4] + a[3] * b[5] + a[5],
+    ]
+}
+
+fn decode_pdf_text_bytes(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    // Filter out non-printable control bytes while preserving readable Latin/UTF-8 text.
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.chars().filter(|&c| !c.is_control() || c == '\t').collect(),
+        Err(_) => bytes
+            .iter()
+            .filter_map(|&b| {
+                if b >= 0x20 && b != 0x7f {
+                    Some(b as char)
+                } else {
+                    None
+                }
+            })
+            .collect(),
+    }
+}
+
+/// Extract positioned text spans for a single page using `lopdf`'s content stream
+/// decoder and font encodings.
+fn extract_lopdf_page_spans(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> Vec<PdfTextSpan> {
+    let (mb_x0, mb_y0, mb_x1, mb_y1) = page_media_box(doc, page_id);
+    let page_w = (mb_x1 - mb_x0).max(1.0);
+    let page_h = (mb_y1 - mb_y0).max(1.0);
+
+    let raw_content = doc.get_page_content(page_id);
+    if raw_content.is_empty() {
+        return Vec::new();
+    }
+    let Ok(content) = lopdf::content::Content::decode(&raw_content) else {
+        return Vec::new();
+    };
+
+    let fonts = doc.get_page_fonts(page_id).unwrap_or_default();
+    let mut encodings: std::collections::HashMap<Vec<u8>, lopdf::Encoding> =
+        std::collections::HashMap::new();
+    for (name, font_dict) in &fonts {
+        if let Ok(enc) = font_dict.get_font_encoding(doc) {
+            encodings.insert(name.clone(), enc);
+        }
+    }
+
+    let mut spans: Vec<PdfTextSpan> = Vec::new();
+    let mut ctm_stack: Vec<[f32; 6]> = Vec::new();
+    let mut ctm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut tm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut tlm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut font_size: f32 = 12.0;
+    let mut leading: f32 = 14.0;
+    let mut cur_font: Vec<u8> = Vec::new();
+
+    let decode_with_font = |bytes: &[u8],
+                            cur_font: &[u8],
+                            encodings: &std::collections::HashMap<Vec<u8>, lopdf::Encoding>|
+     -> String {
+        if let Some(enc) = encodings.get(cur_font) {
+            if let Ok(decoded) = lopdf::Document::decode_text(enc, bytes) {
+                let cleaned: String = decoded
+                    .chars()
+                    .filter(|&c| !c.is_control() || c == '\t')
+                    .collect();
+                if !cleaned.is_empty() {
+                    return cleaned;
+                }
+            }
+        }
+        decode_pdf_text_bytes(bytes)
+    };
+
+    for op in &content.operations {
+        match op.operator.as_str() {
+            "q" => ctm_stack.push(ctm),
+            "Q" => {
+                if let Some(prev) = ctm_stack.pop() {
+                    ctm = prev;
+                }
+            }
+            "cm" if op.operands.len() == 6 => {
+                if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
+                    obj_as_f32(&op.operands[0]),
+                    obj_as_f32(&op.operands[1]),
+                    obj_as_f32(&op.operands[2]),
+                    obj_as_f32(&op.operands[3]),
+                    obj_as_f32(&op.operands[4]),
+                    obj_as_f32(&op.operands[5]),
+                ) {
+                    ctm = mat_mul(ctm, [a, b, c, d, e, f]);
+                }
+            }
+            "BT" => {
+                tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                tlm = tm;
+            }
+            "ET" => {}
+            "Tf" if op.operands.len() >= 2 => {
+                if let Ok(name) = op.operands[0].as_name() {
+                    cur_font = name.to_vec();
+                }
+                if let Some(sz) = obj_as_f32(&op.operands[1]) {
+                    if sz.abs() > 0.1 {
+                        font_size = sz.abs();
+                    }
+                }
+            }
+            "TL" if !op.operands.is_empty() => {
+                if let Some(l) = obj_as_f32(&op.operands[0]) {
+                    leading = l;
+                }
+            }
+            "Tm" if op.operands.len() == 6 => {
+                if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
+                    obj_as_f32(&op.operands[0]),
+                    obj_as_f32(&op.operands[1]),
+                    obj_as_f32(&op.operands[2]),
+                    obj_as_f32(&op.operands[3]),
+                    obj_as_f32(&op.operands[4]),
+                    obj_as_f32(&op.operands[5]),
+                ) {
+                    tm = [a, b, c, d, e, f];
+                    tlm = tm;
+                }
+            }
+            "Td" if op.operands.len() >= 2 => {
+                if let (Some(tx), Some(ty)) = (
+                    obj_as_f32(&op.operands[0]),
+                    obj_as_f32(&op.operands[1]),
+                ) {
+                    tlm = mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
+                    tm = tlm;
+                }
+            }
+            "TD" if op.operands.len() >= 2 => {
+                if let (Some(tx), Some(ty)) = (
+                    obj_as_f32(&op.operands[0]),
+                    obj_as_f32(&op.operands[1]),
+                ) {
+                    leading = -ty;
+                    tlm = mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
+                    tm = tlm;
+                }
+            }
+            "T*" => {
+                tlm = mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -leading]);
+                tm = tlm;
+            }
+            "Tj" | "'" | "\"" | "TJ" => {
+                if op.operator == "'" || op.operator == "\"" {
+                    tlm = mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -leading]);
+                    tm = tlm;
+                }
+                let mut text = String::new();
+                let mut kern_shift_pt = 0.0_f32;
+                match op.operator.as_str() {
+                    "TJ" => {
+                        if let Some(lopdf::Object::Array(items)) = op.operands.first() {
+                            for item in items {
+                                match item {
+                                    lopdf::Object::String(b, _) => {
+                                        text.push_str(&decode_with_font(b, &cur_font, &encodings));
+                                    }
+                                    _ => {
+                                        if let Some(adj) = obj_as_f32(item) {
+                                            // Large negative kerning in PDF TJ arrays represents a word space.
+                                            if adj < -180.0 && !text.ends_with(' ') && !text.is_empty() {
+                                                text.push(' ');
+                                            }
+                                            kern_shift_pt -= (adj / 1000.0) * font_size;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        let str_idx = if op.operator == "\"" { 2 } else { 0 };
+                        if let Some(lopdf::Object::String(b, _)) = op.operands.get(str_idx) {
+                            text.push_str(&decode_with_font(b, &cur_font, &encodings));
+                        }
+                    }
+                }
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let combined = mat_mul(ctm, tm);
+                let scale_x = (combined[0].hypot(combined[1])).max(0.01);
+                let scale_y = (combined[2].hypot(combined[3])).max(0.01);
+                let eff_h = (font_size * scale_y).clamp(4.0, page_h * 0.5);
+                let px_x = combined[4];
+                let px_y = combined[5];
+                let est_w = (text.chars().count() as f32 * font_size * 0.52 + kern_shift_pt)
+                    .max(font_size * 0.4)
+                    * scale_x;
+
+                let nx0 = ((px_x - mb_x0) / page_w).clamp(0.0, 1.0);
+                let nx1 = ((px_x + est_w - mb_x0) / page_w).clamp(nx0, 1.0);
+                let ny0 = (1.0 - (px_y + eff_h * 0.88 - mb_y0) / page_h).clamp(0.0, 1.0);
+                let ny1 = (1.0 - (px_y - eff_h * 0.22 - mb_y0) / page_h).clamp(ny0, 1.0);
+
+                // Advance text matrix horizontally by the rendered text width.
+                tm = mat_mul(
+                    tm,
+                    [1.0, 0.0, 0.0, 1.0, est_w / scale_x.max(0.01), 0.0],
+                );
+
+                // Merge with previous span if directly adjacent on the same line.
+                if let Some(prev) = spans.last_mut() {
+                    let same_line = (prev.y0 - ny0).abs() < (ny1 - ny0).max(0.008) * 0.55;
+                    let gap = nx0 - prev.x1;
+                    if same_line && gap >= -0.006 && gap < 0.018 {
+                        if gap > 0.003 && !prev.text.ends_with(' ') && !text.starts_with(' ') {
+                            prev.text.push(' ');
+                        }
+                        prev.text.push_str(&text);
+                        prev.x1 = prev.x1.max(nx1);
+                        prev.y0 = prev.y0.min(ny0);
+                        prev.y1 = prev.y1.max(ny1);
+                        continue;
+                    }
+                }
+                spans.push(PdfTextSpan {
+                    x0: nx0,
+                    y0: ny0,
+                    x1: nx1,
+                    y1: ny1,
+                    text,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    spans
+}
+
+/// Fast initial PDF load (~20ms): inspects metadata & positioned text via `lopdf`
+/// and reads page dimensions via `hayro`, without rasterizing any pixels yet.
+pub(super) fn load_pdf_summary(path: &str) -> Option<PdfDocSummary> {
+    const MAX_PDF_PAGES: usize = 128;
+
+    let bytes = Arc::new(std::fs::read(path).ok()?);
+
+    let mut meta = PdfMetadata::default();
+    let mut page_texts: Vec<Vec<PdfTextSpan>> = Vec::new();
+    if let Ok(doc) = lopdf::Document::load_mem(&bytes) {
+        let page_map = doc.get_pages();
+        meta.page_count = page_map.len();
+        meta.version = doc.version.clone();
+        meta.title = lopdf_info_string(&doc, b"Title");
+        meta.author = lopdf_info_string(&doc, b"Author");
+        page_texts.reserve(page_map.len().min(MAX_PDF_PAGES));
+        for (_, &page_id) in page_map.iter().take(MAX_PDF_PAGES) {
+            page_texts.push(extract_lopdf_page_spans(&doc, page_id));
+        }
+    }
+
+    let pdf = hayro::hayro_syntax::Pdf::new(bytes.clone()).ok()?;
+    let all_pages = pdf.pages();
+    if all_pages.is_empty() {
+        return None;
+    }
+    if meta.page_count == 0 {
+        meta.page_count = all_pages.len();
+    }
+    let page_sizes: Vec<(f32, f32)> = all_pages
+        .iter()
+        .take(MAX_PDF_PAGES)
+        .map(|p| p.render_dimensions())
+        .collect();
+    if page_texts.len() < page_sizes.len() {
+        page_texts.resize_with(page_sizes.len(), Vec::new);
+    }
+
+    Some(PdfDocSummary {
+        meta,
+        page_sizes,
+        page_texts,
+        bytes,
+    })
+}
+
+/// Rasterize a single PDF page directly into a GPU-ready `gpui::RenderImage`
+/// (BGRA8, zero PNG encode/decode overhead) at the requested scale / max edge.
+pub(super) fn render_pdf_page_scaled<'a>(
+    pdf: &'a hayro::hayro_syntax::Pdf,
+    cache: &hayro::RenderCache<'a>,
+    page_idx: usize,
+    base_scale: f32,
+    max_edge: f32,
+) -> Option<RenderedPdfPage> {
+    let page = pdf.pages().get(page_idx)?;
+    let (pw, ph) = page.render_dimensions();
+    let max_dim = pw.max(ph).max(1.0);
+    let scale = base_scale.min(max_edge / max_dim).max(0.15);
+    let interpreter_settings = hayro::hayro_interpret::InterpreterSettings::default();
+    let render_settings = hayro::RenderSettings::default();
+    let pixmap_settings = hayro::PixmapSettings {
+        x_scale: scale,
+        y_scale: scale,
+        bg_color: hayro::vello_cpu::color::palette::css::WHITE.into(),
+    };
+    let pixmap = hayro::render(
+        page,
+        cache,
+        &interpreter_settings,
+        &render_settings,
+        &pixmap_settings,
+    );
+    let width = pixmap.width() as u32;
+    let height = pixmap.height() as u32;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    // Rendered onto opaque white, so alpha is 255 everywhere (premul == unpremul).
+    // Swap R <-> B in-place to BGRA8 for `gpui::RenderImage`.
+    let mut bgra = pixmap.data_as_u8_slice().to_vec();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let rgba_img = image::RgbaImage::from_raw(width, height, bgra)?;
+    let frame = image::Frame::new(rgba_img);
+    Some(RenderedPdfPage {
+        image: Arc::new(gpui::RenderImage::new(vec![frame])),
+        width,
+        height,
+    })
+}
+
+/// Full-resolution page render for the main PDF viewer (`1.5x`, max `1500px`).
+pub(super) fn render_pdf_page<'a>(
+    pdf: &'a hayro::hayro_syntax::Pdf,
+    cache: &hayro::RenderCache<'a>,
+    page_idx: usize,
+) -> Option<RenderedPdfPage> {
+    render_pdf_page_scaled(pdf, cache, page_idx, 1.5, 1500.0)
+}
+
+/// Lightweight low-resolution thumbnail render for the sidebar (`<= 240px`).
+pub(super) fn render_pdf_thumbnail<'a>(
+    pdf: &'a hayro::hayro_syntax::Pdf,
+    cache: &hayro::RenderCache<'a>,
+    page_idx: usize,
+) -> Option<RenderedPdfPage> {
+    render_pdf_page_scaled(pdf, cache, page_idx, 0.45, 240.0)
 }
 
 /// Read image bytes and dimensions away from the UI thread. Keep normal-sized
@@ -834,4 +1283,59 @@ fn visible(points: &[(f32, f32)], x: f32, y: f32, w: f32, h: f32) -> bool {
         max_y = max_y.max(p.1);
     }
     min_x <= x + w && max_x >= x && min_y <= y + h && max_y >= y
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::{Document, Object, Stream, dictionary};
+
+    #[test]
+    fn lopdf_and_hayro_render_pdf_end_to_end() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 300.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        let info_id = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Peeklet Test PDF"),
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.trailer.set("Info", info_id);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "peeklet-pdf-test-{}.pdf",
+            std::process::id()
+        ));
+        doc.save(&tmp).expect("save test pdf");
+        let summary = load_pdf_summary(&tmp.to_string_lossy()).expect("load test pdf summary");
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(summary.meta.page_count, 1);
+        assert_eq!(summary.meta.version, "1.5");
+        assert_eq!(summary.meta.title.as_deref(), Some("Peeklet Test PDF"));
+        assert_eq!(summary.page_sizes.len(), 1);
+
+        let pdf = hayro::hayro_syntax::Pdf::new(summary.bytes).expect("parse hayro pdf");
+        let cache = hayro::RenderCache::new();
+        let page = render_pdf_page(&pdf, &cache, 0).expect("render page 0");
+        assert_eq!(page.width, 300);
+        assert_eq!(page.height, 450);
+    }
 }

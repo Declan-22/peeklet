@@ -13,7 +13,12 @@ use gpui::{
     StyledText, UnderlineStyle, Window, div, prelude::*, px, rgba, svg,
 };
 
-const TODO_CHECK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></svg>"#;
+const TODO_CHECK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="6 6.5 12 12"><path fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" d="M8 13.75s1.6.912 2.4 2.25c0 0 2.4-5.25 5.6-7"/></svg>"#;
+
+const BULLET_RING_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<circle cx="12" cy="12" r="9.25" fill="none" stroke="currentColor" stroke-width="3.5" />
+</svg>"#;
 
 /// Parse a Markdown task list line (`- [ ] ...`, `* [x] ...`, `+ [X] ...`).
 /// Returns `(check_char_byte_offset, is_checked, content_byte_offset)` if matched.
@@ -46,7 +51,16 @@ pub fn parse_task_line(line: &str) -> Option<(usize, bool, usize)> {
     Some((ws_len + 3, checked, ws_len + 2 + after_bracket))
 }
 
-use crate::theme::Theme;
+use crate::theme::{Theme, lerp_rgb};
+
+/// State and callbacks for an interactive, animated Markdown task checkbox.
+pub struct TaskCheckboxProps {
+    pub id: String,
+    pub hover_k: f32,
+    pub check_k: f32,
+    pub on_toggle: Box<dyn Fn(&mut Window, &mut App)>,
+    pub on_hover: Box<dyn Fn(bool, &mut Window, &mut App)>,
+}
 
 /// Whether a file path is a Markdown document.
 pub fn is_markdown_path(path: &str) -> bool {
@@ -62,6 +76,19 @@ pub fn is_markdown_path(path: &str) -> bool {
 pub fn is_fence_line(line: &str) -> bool {
     let trimmed = line.trim_start();
     trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+/// Extract the language identifier from an opening fence line (e.g. ```` ```rust ```` -> `Some("rust")`).
+pub fn fence_language(line: &str) -> Option<String> {
+    if !is_fence_line(line) {
+        return None;
+    }
+    let lang = line.trim().trim_start_matches(['`', '~']).trim();
+    if lang.is_empty() {
+        None
+    } else {
+        Some(lang.to_string())
+    }
 }
 
 /// Whether a line is a Markdown table separator row (`|---|---|`, `|:---|---:|`, etc.).
@@ -134,28 +161,34 @@ fn is_horizontal_rule(line: &str) -> bool {
     count >= 3
 }
 
-/// Highlight all Markdown syntax symbols in `accent`, leaving text in
-/// `default_color`.
+/// Highlight Markdown syntax symbols in `symbol_color` (`text_faint`),
+/// keeping the `x`/`X` inside task brackets and link URLs inside `(...)`
+/// in `accent_color`, and leaving normal text in `default_color`.
 pub fn markdown_symbol_spans(
     line: &str,
-    accent: u32,
+    symbol_color: u32,
+    accent_color: u32,
     default_color: u32,
 ) -> Vec<(u32, usize, usize)> {
+    const MARK_DEFAULT: u8 = 0;
+    const MARK_SYMBOL: u8 = 1;
+    const MARK_ACCENT: u8 = 2;
+
     let n = line.len();
     if n == 0 {
         return Vec::new();
     }
     let bytes = line.as_bytes();
-    let mut marks = vec![false; n];
+    let mut marks = vec![MARK_DEFAULT; n];
 
     // Table separator row (`|---|---|`): highlight the whole separator.
     if is_table_separator(line) {
-        return vec![(accent, 0, n)];
+        return vec![(symbol_color, 0, n)];
     }
 
     // Horizontal rule: highlight the entire rule.
     if is_horizontal_rule(line) {
-        return vec![(accent, 0, n)];
+        return vec![(symbol_color, 0, n)];
     }
 
     // Leading whitespace.
@@ -169,15 +202,15 @@ pub fn markdown_symbol_spans(
         let fence = bytes[pos];
         let mut end = pos;
         while end < n && bytes[end] == fence {
-            marks[end] = true;
+            marks[end] = MARK_SYMBOL;
             end += 1;
         }
-        return marks_to_spans(&marks, accent, default_color);
+        return marks_to_spans(&marks, symbol_color, accent_color, default_color);
     }
 
     // Blockquote prefix (`> `).
     while pos < n && bytes[pos] == b'>' {
-        marks[pos] = true;
+        marks[pos] = MARK_SYMBOL;
         pos += 1;
         if pos < n && bytes[pos] == b' ' {
             pos += 1;
@@ -192,14 +225,14 @@ pub fn markdown_symbol_spans(
         }
         if h_end == n || bytes[h_end] == b' ' {
             for m in &mut marks[pos..h_end] {
-                *m = true;
+                *m = MARK_SYMBOL;
             }
             pos = h_end;
         }
     } else if pos < n {
         // Unordered list marker (`- `, `* `, `+ `) + optional task checkbox.
         if matches!(bytes[pos], b'-' | b'*' | b'+') && pos + 1 < n && bytes[pos + 1] == b' ' {
-            marks[pos] = true;
+            marks[pos] = MARK_SYMBOL;
             pos += 2;
             if pos + 3 <= n
                 && bytes[pos] == b'['
@@ -207,9 +240,13 @@ pub fn markdown_symbol_spans(
                 && bytes[pos + 2] == b']'
                 && (pos + 3 == n || bytes[pos + 3] == b' ')
             {
-                marks[pos] = true;
-                marks[pos + 1] = true;
-                marks[pos + 2] = true;
+                marks[pos] = MARK_SYMBOL;
+                marks[pos + 1] = if matches!(bytes[pos + 1], b'x' | b'X') {
+                    MARK_ACCENT
+                } else {
+                    MARK_SYMBOL
+                };
+                marks[pos + 2] = MARK_SYMBOL;
                 pos += 3;
             }
         } else if bytes[pos].is_ascii_digit() {
@@ -220,7 +257,7 @@ pub fn markdown_symbol_spans(
             }
             if d_end + 1 < n && matches!(bytes[d_end], b'.' | b')') && bytes[d_end + 1] == b' ' {
                 for m in &mut marks[pos..=d_end] {
-                    *m = true;
+                    *m = MARK_SYMBOL;
                 }
                 pos = d_end + 2;
             }
@@ -234,12 +271,12 @@ pub fn markdown_symbol_spans(
         let b = bytes[i];
         if b == b'\\' && i + 1 < n {
             // Escaped symbol: highlight the backslash itself.
-            marks[i] = true;
+            marks[i] = MARK_SYMBOL;
             i += 2;
             continue;
         }
         if b == b'`' {
-            marks[i] = true;
+            marks[i] = MARK_SYMBOL;
             in_code = !in_code;
             i += 1;
             continue;
@@ -250,30 +287,35 @@ pub fn markdown_symbol_spans(
         }
         match b {
             b'*' | b'_' | b'|' => {
-                marks[i] = true;
+                marks[i] = MARK_SYMBOL;
                 i += 1;
             }
             b'~' if i + 1 < n && bytes[i + 1] == b'~' => {
-                marks[i] = true;
-                marks[i + 1] = true;
+                marks[i] = MARK_SYMBOL;
+                marks[i + 1] = MARK_SYMBOL;
                 i += 2;
             }
             b'!' if i + 1 < n && bytes[i + 1] == b'[' => {
-                marks[i] = true;
-                marks[i + 1] = true;
+                marks[i] = MARK_SYMBOL;
+                marks[i + 1] = MARK_SYMBOL;
                 i += 2;
             }
             b'[' | b']' => {
-                marks[i] = true;
+                marks[i] = MARK_SYMBOL;
                 i += 1;
             }
             b'(' if i > 0 && bytes[i - 1] == b']' => {
-                // Highlight link URL parentheses `(` and matching `)`.
-                marks[i] = true;
+                // Highlight link parentheses in `symbol_color` and the URL inside in `accent_color`.
+                marks[i] = MARK_SYMBOL;
                 if let Some(close) = bytes[i + 1..].iter().position(|&c| c == b')') {
-                    marks[i + 1 + close] = true;
+                    for m in &mut marks[i + 1..i + 1 + close] {
+                        *m = MARK_ACCENT;
+                    }
+                    marks[i + 1 + close] = MARK_SYMBOL;
+                    i += close + 2;
+                } else {
+                    i += 1;
                 }
-                i += 1;
             }
             _ => {
                 i += 1;
@@ -281,29 +323,41 @@ pub fn markdown_symbol_spans(
         }
     }
 
-    marks_to_spans(&marks, accent, default_color)
+    marks_to_spans(&marks, symbol_color, accent_color, default_color)
 }
 
-fn marks_to_spans(marks: &[bool], accent: u32, default_color: u32) -> Vec<(u32, usize, usize)> {
+fn marks_to_spans(
+    marks: &[u8],
+    symbol_color: u32,
+    accent_color: u32,
+    default_color: u32,
+) -> Vec<(u32, usize, usize)> {
     let mut out = Vec::new();
     let mut start = 0usize;
     while start < marks.len() {
-        let is_sym = marks[start];
+        let kind = marks[start];
         let mut end = start + 1;
-        while end < marks.len() && marks[end] == is_sym {
+        while end < marks.len() && marks[end] == kind {
             end += 1;
         }
-        out.push((if is_sym { accent } else { default_color }, start, end));
+        let color = match kind {
+            1 => symbol_color,
+            2 => accent_color,
+            _ => default_color,
+        };
+        out.push((color, start, end));
         start = end;
     }
     out
 }
 
-/// Inline parsed text + GPUI `HighlightStyle` ranges + clickable URL ranges.
+/// Inline parsed text + GPUI `HighlightStyle` ranges + clickable URL ranges +
+/// inline code byte ranges (rendered in `FONT_MONO`).
 struct InlineRendered {
     text: String,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
     links: Vec<(Range<usize>, String)>,
+    code_ranges: Vec<Range<usize>>,
 }
 
 /// Merge an inner `HighlightStyle` on top of an outer inherited style.
@@ -337,6 +391,7 @@ fn parse_inline(src: &str, t: &Theme) -> InlineRendered {
     let mut out = String::with_capacity(src.len());
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let mut links: Vec<(Range<usize>, String)> = Vec::new();
+    let mut code_ranges: Vec<Range<usize>> = Vec::new();
     parse_inline_into(
         src,
         t,
@@ -344,11 +399,13 @@ fn parse_inline(src: &str, t: &Theme) -> InlineRendered {
         &mut out,
         &mut highlights,
         &mut links,
+        &mut code_ranges,
     );
     InlineRendered {
         text: out,
         highlights,
         links,
+        code_ranges,
     }
 }
 
@@ -359,6 +416,7 @@ fn parse_inline_into(
     out: &mut String,
     highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
     links: &mut Vec<(Range<usize>, String)>,
+    code_ranges: &mut Vec<Range<usize>>,
 ) {
     let bytes = src.as_bytes();
     let n = bytes.len();
@@ -395,12 +453,13 @@ fn parse_inline_into(
                     let style = merge_style(
                         base,
                         HighlightStyle {
-                            color: Some(Hsla::from(rgba(t.accent))),
+                            color: Some(Hsla::from(rgba(t.text_primary))),
                             background_color: Some(Hsla::from(rgba(t.bg_sunken))),
                             ..Default::default()
                         },
                     );
                     highlights.push((start..end, style));
+                    code_ranges.push(start..end);
                 }
                 plain_start = out.len();
                 i = i + 1 + end_rel + 1;
@@ -440,7 +499,7 @@ fn parse_inline_into(
                             },
                         );
                         let link_start = out.len();
-                        parse_inline_into(label, t, link_style, out, highlights, links);
+                        parse_inline_into(label, t, link_style, out, highlights, links, code_ranges);
                         let link_end = out.len();
                         if !is_image && link_start < link_end && !url.is_empty() {
                             links.push((link_start..link_end, url));
@@ -462,12 +521,12 @@ fn parse_inline_into(
                     let style = merge_style(
                         base,
                         HighlightStyle {
-                            font_weight: Some(FontWeight::SEMIBOLD),
+                            font_weight: Some(FontWeight::MEDIUM),
                             font_style: Some(FontStyle::Italic),
                             ..Default::default()
                         },
                     );
-                    parse_inline_into(&src[i + 3..i + 3 + end_rel], t, style, out, highlights, links);
+                    parse_inline_into(&src[i + 3..i + 3 + end_rel], t, style, out, highlights, links, code_ranges);
                     plain_start = out.len();
                     i = i + 3 + end_rel + 3;
                     continue;
@@ -484,11 +543,11 @@ fn parse_inline_into(
                     let style = merge_style(
                         base,
                         HighlightStyle {
-                            font_weight: Some(FontWeight::SEMIBOLD),
+                            font_weight: Some(FontWeight::MEDIUM),
                             ..Default::default()
                         },
                     );
-                    parse_inline_into(&src[i + 2..i + 2 + end_rel], t, style, out, highlights, links);
+                    parse_inline_into(&src[i + 2..i + 2 + end_rel], t, style, out, highlights, links, code_ranges);
                     plain_start = out.len();
                     i = i + 2 + end_rel + 2;
                     continue;
@@ -512,7 +571,7 @@ fn parse_inline_into(
                             ..Default::default()
                         },
                     );
-                    parse_inline_into(&src[i + 2..i + 2 + end_rel], t, style, out, highlights, links);
+                    parse_inline_into(&src[i + 2..i + 2 + end_rel], t, style, out, highlights, links, code_ranges);
                     plain_start = out.len();
                     i = i + 2 + end_rel + 2;
                     continue;
@@ -533,7 +592,7 @@ fn parse_inline_into(
                             ..Default::default()
                         },
                     );
-                    parse_inline_into(&src[i + 1..i + 1 + end_rel], t, style, out, highlights, links);
+                    parse_inline_into(&src[i + 1..i + 1 + end_rel], t, style, out, highlights, links, code_ranges);
                     plain_start = out.len();
                     i = i + 1 + end_rel + 1;
                     continue;
@@ -603,40 +662,82 @@ fn slice_highlights(
         .collect()
 }
 
-/// Render parsed inline Markdown. When links are present, only the link text
-/// itself gets `cursor_pointer()` and opens the URL on click; clicking anywhere
-/// else on the line bubbles up to edit the line normally.
-fn render_inline_element(parsed: InlineRendered) -> AnyElement {
-    if parsed.links.is_empty() {
+/// Render parsed inline Markdown. Inline code segments always render in
+/// `FONT_MONO`, and link segments get `cursor_pointer()` and open on click.
+fn render_inline_element(parsed: InlineRendered, wrap: bool) -> AnyElement {
+    if parsed.links.is_empty() && parsed.code_ranges.is_empty() {
         return StyledText::new(parsed.text)
             .with_highlights(parsed.highlights)
             .into_any_element();
     }
-    let mut row = div().flex().flex_row().items_center().whitespace_nowrap();
-    let mut cursor = 0usize;
-    for (range, url) in parsed.links {
-        if range.start > cursor {
-            let seg = parsed.text[cursor..range.start].to_string();
-            let hi = slice_highlights(&parsed.highlights, cursor..range.start);
-            row = row.child(StyledText::new(seg).with_highlights(hi));
+    let mut cuts: Vec<usize> = Vec::with_capacity(
+        2 + parsed.links.len() * 2 + parsed.code_ranges.len() * 2,
+    );
+    cuts.push(0);
+    cuts.push(parsed.text.len());
+    for (r, _) in &parsed.links {
+        cuts.push(r.start);
+        cuts.push(r.end);
+    }
+    for r in &parsed.code_ranges {
+        cuts.push(r.start);
+        cuts.push(r.end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut row = div().flex().flex_row().items_center().min_w(px(0.));
+    row = if wrap {
+        row.flex_wrap().w_full().overflow_hidden()
+    } else {
+        row.whitespace_nowrap()
+    };
+
+    for pair in cuts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a >= b {
+            continue;
         }
-        let seg = parsed.text[range.start..range.end].to_string();
-        let hi = slice_highlights(&parsed.highlights, range.start..range.end);
-        row = row.child(
-            div()
+        let seg = parsed.text[a..b].to_string();
+        let mut hi = slice_highlights(&parsed.highlights, a..b);
+        let is_code = parsed
+            .code_ranges
+            .iter()
+            .any(|r| r.start <= a && b <= r.end);
+        let link_url = parsed
+            .links
+            .iter()
+            .find(|(r, _)| r.start <= a && b <= r.end)
+            .map(|(_, u)| u.clone());
+
+        let code_bg = if is_code {
+            let bg = hi.iter().find_map(|(_, s)| s.background_color);
+            for (_, s) in &mut hi {
+                s.background_color = None;
+            }
+            bg
+        } else {
+            None
+        };
+
+        let styled = StyledText::new(seg).with_highlights(hi);
+        let mut span = div().min_w(px(0.)).max_w_full().overflow_hidden().child(styled);
+        if is_code {
+            span = span
+                .font_family(crate::theme::FONT_MONO)
+                .px(px(4.))
+                .rounded(px(6.))
+                .when_some(code_bg, |d, bg| d.bg(bg));
+        }
+        if let Some(url) = link_url {
+            span = span
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     cx.open_url(&url);
                     cx.stop_propagation();
-                })
-                .child(StyledText::new(seg).with_highlights(hi)),
-        );
-        cursor = range.end;
-    }
-    if cursor < parsed.text.len() {
-        let seg = parsed.text[cursor..].to_string();
-        let hi = slice_highlights(&parsed.highlights, cursor..parsed.text.len());
-        row = row.child(StyledText::new(seg).with_highlights(hi));
+                });
+        }
+        row = row.child(span);
     }
     row.into_any_element()
 }
@@ -676,12 +777,12 @@ pub fn render_markdown_table(
                 .font_family(font_family)
                 .text_size(px(font_size - 0.5))
                 .font_weight(if is_header {
-                    FontWeight::SEMIBOLD
+                    FontWeight::MEDIUM
                 } else {
                     FontWeight::NORMAL
                 })
                 .text_color(rgba(t.text_primary))
-                .child(render_inline_element(parsed));
+                .child(render_inline_element(parsed, true));
             if col + 1 < col_count {
                 cell = cell.border_r_1().border_color(rgba(t.border_color));
             }
@@ -708,8 +809,66 @@ pub fn render_markdown_table(
     table.into_any_element()
 }
 
-/// Render a single Markdown table row at uniform `row_height` (for Stacked
-/// live-preview mode where every buffer line keeps 1-to-1 vertical alignment).
+/// Render a headless chunk of Markdown table body rows (used when Split view
+/// scrolls into the middle of a large table past its header row).
+pub fn render_markdown_table_body(
+    body_rows: &[Vec<&str>],
+    is_last_chunk: bool,
+    font_size: f32,
+    font_family: &'static str,
+    t: &Theme,
+) -> AnyElement {
+    let col_count = body_rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+    let mut table = div()
+        .w_full()
+        .mb(px(if is_last_chunk { 4.0 } else { 0.0 }))
+        .flex()
+        .flex_col()
+        .border_l_1()
+        .border_r_1()
+        .border_t_1()
+        .border_color(rgba(t.border_color))
+        .overflow_hidden();
+    if is_last_chunk {
+        table = table.border_b_1().rounded_b(px(6.));
+    }
+    for (idx, cells) in body_rows.iter().enumerate() {
+        let is_last = idx + 1 == body_rows.len();
+        let mut row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .bg(rgba(t.bg_canvas));
+        if !is_last {
+            row = row.border_b_1().border_color(rgba(t.border_color));
+        }
+        for col in 0..col_count {
+            let cell_text = cells.get(col).copied().unwrap_or("");
+            let parsed = parse_inline(cell_text, t);
+            let mut cell = div()
+                .flex_1()
+                .min_w(px(0.))
+                .px(px(10.))
+                .py(px(6.))
+                .font_family(font_family)
+                .text_size(px(font_size - 0.5))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(rgba(t.text_primary))
+                .child(render_inline_element(parsed, true));
+            if col + 1 < col_count {
+                cell = cell.border_r_1().border_color(rgba(t.border_color));
+            }
+            row = row.child(cell);
+        }
+        table = table.child(row);
+    }
+    table.into_any_element()
+}
+
+/// Render a single Markdown table row (for Stacked live-preview mode).
+/// Continuation wrap rows collapse to 0px and the separator row renders as a
+/// flush 1px border so there are no blank gaps between header and body rows.
 pub fn render_markdown_table_line(
     full_line: &str,
     kind: TableRowKind,
@@ -720,16 +879,14 @@ pub fn render_markdown_table_line(
     t: &Theme,
 ) -> AnyElement {
     if !is_first_wrap_row {
-        return div().w_full().h(px(row_height)).into_any_element();
+        return div().w_full().h(px(0.)).into_any_element();
     }
     match kind {
         TableRowKind::Separator => {
             return div()
                 .w_full()
-                .h(px(row_height))
-                .flex()
-                .items_center()
-                .child(div().w_full().h(px(1.)).bg(rgba(t.border_color)))
+                .h(px(1.))
+                .bg(rgba(t.border_color))
                 .into_any_element();
         }
         TableRowKind::Header | TableRowKind::Body { .. } => {
@@ -739,7 +896,7 @@ pub fn render_markdown_table_line(
             let col_count = cells.len().max(1);
             let mut row = div()
                 .w_full()
-                .h(px(row_height))
+                .min_h(px(row_height))
                 .flex()
                 .flex_row()
                 .items_stretch()
@@ -748,10 +905,10 @@ pub fn render_markdown_table_line(
                 .border_color(rgba(t.border_color))
                 .bg(rgba(if is_header { t.bg_sunken } else { t.bg_canvas }));
             if is_header {
-                row = row.border_t_1().rounded_t(px(6.));
+                row = row.border_t_1().rounded_t(px(10.)).overflow_hidden();
             }
             if is_last {
-                row = row.border_b_1().rounded_b(px(6.));
+                row = row.border_b_1().rounded_b(px(10.)).overflow_hidden();
             } else if !is_header {
                 row = row.border_b_1();
             }
@@ -761,20 +918,26 @@ pub fn render_markdown_table_line(
                 let mut cell = div()
                     .flex_1()
                     .min_w(px(0.))
+                    .overflow_hidden()
                     .px(px(8.))
+                    .py(px(4.))
                     .flex()
                     .items_center()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
                     .font_family(font_family)
                     .text_size(px(font_size - 0.5))
                     .font_weight(if is_header {
-                        FontWeight::SEMIBOLD
+                        FontWeight::MEDIUM
                     } else {
                         FontWeight::NORMAL
                     })
                     .text_color(rgba(t.text_primary))
-                    .child(render_inline_element(parsed));
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .child(render_inline_element(parsed, true)),
+                    );
                 if col + 1 < col_count {
                     cell = cell.border_r_1().border_color(rgba(t.border_color));
                 }
@@ -809,15 +972,19 @@ pub struct QuotePos {
 #[allow(clippy::too_many_arguments)]
 pub fn render_markdown_wrapped_row(
     row_text: &str,
+    row_byte_start: usize,
     full_line: &str,
     is_first_wrap_row: bool,
     in_code_block: bool,
+    code_lang: Option<&str>,
+    is_dark: bool,
     quote_pos: QuotePos,
     row_height: f32,
     font_size: f32,
     font_family: &'static str,
+    natural_wrap: bool,
     t: &Theme,
-    on_toggle_task: Option<Box<dyn Fn(&mut Window, &mut App)>>,
+    task_checkbox: Option<TaskCheckboxProps>,
 ) -> AnyElement {
     // Code fence delimiter line.
     if is_fence_line(full_line) {
@@ -845,22 +1012,62 @@ pub fn render_markdown_wrapped_row(
             .into_any_element();
     }
 
-    // Line inside a fenced code block.
+    // Line inside a fenced code block (always rendered in monospace; syntax
+    // highlighted with the Paper syntax theme when a language is specified).
     if in_code_block {
-        return div()
+        let mut el = div()
             .w_full()
-            .h(px(row_height))
             .px(px(10.))
-            .flex()
-            .items_center()
-            .whitespace_nowrap()
-            .overflow_hidden()
             .bg(rgba(t.bg_sunken))
+            .when(quote_pos.is_first, |d| d.rounded_t(px(6.)))
+            .when(quote_pos.is_last, |d| d.rounded_b(px(6.)))
             .font_family(crate::theme::FONT_MONO)
             .text_size(px(font_size - 1.0))
-            .text_color(rgba(t.text_primary))
-            .child(row_text.to_string())
-            .into_any_element();
+            .text_color(rgba(t.text_primary));
+        if natural_wrap {
+            el = el.min_h(px(row_height)).py(px(2.));
+        } else {
+            el = el
+                .h(px(row_height))
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .overflow_hidden();
+        }
+        if let Some(lang) = code_lang.filter(|l| !l.trim().is_empty()) {
+            if !row_text.is_empty() {
+                let row_end = row_byte_start + row_text.len();
+                let spans = super::syntax::highlight_line_spans(
+                    full_line,
+                    lang,
+                    is_dark,
+                    t.text_primary,
+                );
+                let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+                for (color, s, e) in spans {
+                    if color == t.text_primary || e <= row_byte_start || s >= row_end {
+                        continue;
+                    }
+                    let cs = s.max(row_byte_start) - row_byte_start;
+                    let ce = e.min(row_end) - row_byte_start;
+                    if cs < ce {
+                        highlights.push((
+                            cs..ce,
+                            HighlightStyle {
+                                color: Some(Hsla::from(rgba(color))),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                }
+                if !highlights.is_empty() {
+                    return el
+                        .child(StyledText::new(row_text.to_string()).with_highlights(highlights))
+                        .into_any_element();
+                }
+            }
+        }
+        return el.child(row_text.to_string()).into_any_element();
     }
 
     // Horizontal rule.
@@ -903,19 +1110,23 @@ pub fn render_markdown_wrapped_row(
                 4 => 15.0,
                 _ => font_size,
             };
-            return div()
+            let mut el = div()
                 .w_full()
-                .h(px(row_height))
-                .flex()
-                .items_center()
-                .whitespace_nowrap()
-                .overflow_hidden()
                 .font_family(font_family)
                 .text_size(px(size))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgba(t.text_primary))
-                .child(render_inline_element(parsed))
-                .into_any_element();
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgba(t.text_primary));
+            if natural_wrap {
+                el = el.min_h(px(row_height)).py(px(2.));
+            } else {
+                el = el
+                    .h(px(row_height))
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .overflow_hidden();
+            }
+            return el.child(render_inline_element(parsed, natural_wrap)).into_any_element();
         }
     }
 
@@ -932,35 +1143,46 @@ pub fn render_markdown_wrapped_row(
         let parsed = parse_inline(content, t);
         let mut bar = div()
             .w(px(2.5))
-            .h_full()
             .flex_shrink_0()
-            .bg(rgba(t.accent));
+            .bg(rgba(t.border_strong));
+        if !natural_wrap {
+            bar = bar.h_full();
+        }
         if quote_pos.is_first {
             bar = bar.rounded_t(px(1.5));
         }
         if quote_pos.is_last {
             bar = bar.rounded_b(px(1.5));
         }
-        return div()
+        let mut text_el = div()
+            .flex_1()
+            .min_w(px(0.))
+            .font_family(font_family)
+            .text_size(px(font_size))
+            .text_color(rgba(t.text_secondary));
+        if natural_wrap {
+            text_el = text_el.py(px(2.));
+        } else {
+            text_el = text_el
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .overflow_hidden();
+        }
+        let mut wrap = div()
             .w_full()
-            .h(px(row_height))
             .flex()
             .flex_row()
             .items_stretch()
-            .gap(px(10.))
+            .gap(px(10.));
+        wrap = if natural_wrap {
+            wrap.min_h(px(row_height))
+        } else {
+            wrap.h(px(row_height))
+        };
+        return wrap
             .child(bar)
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .font_family(font_family)
-                    .text_size(px(font_size))
-                    .text_color(rgba(t.text_secondary))
-                    .child(render_inline_element(parsed)),
-            )
+            .child(text_el.child(render_inline_element(parsed, natural_wrap)))
             .into_any_element();
     }
 
@@ -1003,81 +1225,101 @@ pub fn render_markdown_wrapped_row(
                 .flex_shrink_0()
                 .into_any_element()
         } else if is_task {
+            let (hover_k, check_k) = match task_checkbox.as_ref() {
+                Some(props) => (props.hover_k.clamp(0.0, 1.0), props.check_k.clamp(0.0, 1.0)),
+                None => (0.0, if checked { 1.0 } else { 0.0 }),
+            };
+            let unchecked_bg = lerp_rgb(t.bg_sunken, t.bg_active, hover_k);
+            let bg_col = lerp_rgb(unchecked_bg, t.accent_fill, check_k);
+            let border_col = lerp_rgb(t.border_strong, t.accent_fill, check_k);
             let mut box_el = div()
                 .w(px(15.))
                 .h(px(15.))
+                .when(natural_wrap, |d| d.mt(px(4.)))
                 .rounded(px(4.))
                 .border_1()
-                .border_color(rgba(if checked {
-                    t.accent
-                } else {
-                    t.border_strong
-                }))
-                .bg(rgba(if checked {
-                    t.accent
-                } else {
-                    t.bg_sunken
-                }))
+                .border_color(rgba(border_col))
+                .bg(rgba(bg_col))
                 .flex()
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
-                .cursor_pointer()
-                .hover(|s| {
-                    s.border_color(rgba(t.accent))
-                });
-            if checked {
+                .cursor_pointer();
+            if check_k > 0.01 {
                 box_el = box_el.child(
                     svg()
                         .data(TODO_CHECK_SVG)
-                        .w(px(10.))
-                        .h(px(10.))
-                        .text_color(rgba(t.accent_text)),
+                        .w(px(11.))
+                        .h(px(11.))
+                        .opacity(check_k)
+                        .text_color(rgba(t.accent_strong)),
                 );
             }
-            if let Some(toggle) = on_toggle_task {
-                box_el = box_el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    toggle(window, cx);
-                    cx.stop_propagation();
-                });
+            if let Some(props) = task_checkbox {
+                let on_toggle = props.on_toggle;
+                let on_hover = props.on_hover;
+                box_el
+                    .id(props.id)
+                    .on_hover(move |hovered, window, cx| {
+                        on_hover(*hovered, window, cx);
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        on_toggle(window, cx);
+                        cx.stop_propagation();
+                    })
+                    .into_any_element()
+            } else {
+                box_el.into_any_element()
             }
-            box_el.into_any_element()
         } else {
             div()
                 .w(px(12.))
+                .when(natural_wrap, |d| d.mt(px(4.)))
                 .flex()
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
-                .text_size(px(font_size))
-                .text_color(rgba(t.accent))
-                .child("•")
+                .child(
+                    svg()
+                        .data(BULLET_RING_SVG)
+                        .w(px(7.))
+                        .h(px(7.))
+                        .text_color(rgba(t.text_primary)),
+                )
                 .into_any_element()
         };
         let mut text_div = div()
             .flex_1()
-            .whitespace_nowrap()
-            .overflow_hidden()
+            .min_w(px(0.))
             .font_family(font_family)
             .text_size(px(font_size))
             .text_color(rgba(if checked {
-                t.text_secondary
+                t.text_faint
             } else {
                 t.text_primary
             }));
+        if natural_wrap {
+            text_div = text_div.py(px(1.));
+        } else {
+            text_div = text_div.whitespace_nowrap().overflow_hidden();
+        }
         if checked {
             text_div = text_div.line_through();
         }
-        return div()
+        let mut wrap = div()
             .w_full()
-            .h(px(row_height))
             .pl(px(indent_px))
             .flex()
             .flex_row()
-            .items_center()
-            .gap(px(if is_task { 8.0 } else { 6.0 }))
+            .gap(px(if is_task { 8.0 } else { 6.0 }));
+        wrap = if natural_wrap {
+            wrap.min_h(px(row_height)).items_start()
+        } else {
+            wrap.h(px(row_height)).items_center()
+        };
+        return wrap
             .child(marker)
-            .child(text_div.child(render_inline_element(parsed)))
+            .child(text_div.child(render_inline_element(parsed, natural_wrap)))
             .into_any_element();
     }
 
@@ -1102,50 +1344,61 @@ pub fn render_markdown_wrapped_row(
             row_text
         };
         let parsed = parse_inline(content, t);
-        return div()
+        let mut text_el = div()
+            .flex_1()
+            .min_w(px(0.))
+            .font_family(font_family)
+            .text_size(px(font_size))
+            .text_color(rgba(t.text_primary));
+        if natural_wrap {
+            text_el = text_el.py(px(1.));
+        } else {
+            text_el = text_el.whitespace_nowrap().overflow_hidden();
+        }
+        let mut wrap = div()
             .w_full()
-            .h(px(row_height))
             .pl(px(indent_px))
             .flex()
             .flex_row()
-            .items_center()
-            .gap(px(6.))
+            .gap(px(6.));
+        wrap = if natural_wrap {
+            wrap.min_h(px(row_height)).items_start()
+        } else {
+            wrap.h(px(row_height)).items_center()
+        };
+        return wrap
             .child(
                 div()
                     .flex_shrink_0()
+                    .when(natural_wrap, |d| d.mt(px(1.)))
                     .font_family(font_family)
                     .text_size(px(font_size))
-                    .text_color(rgba(if is_first_wrap_row { t.accent } else { 0x00000000 }))
+                    .text_color(rgba(if is_first_wrap_row { t.text_primary } else { 0x00000000 }))
                     .child(num_label),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .font_family(font_family)
-                    .text_size(px(font_size))
-                    .text_color(rgba(t.text_primary))
-                    .child(render_inline_element(parsed)),
-            )
+            .child(text_el.child(render_inline_element(parsed, natural_wrap)))
             .into_any_element();
     }
 
     // Regular paragraph line with inline formatting.
     let parsed = parse_inline(row_text, t);
-    div()
+    let mut el = div()
         .w_full()
-        .h(px(row_height))
-        .flex()
-        .items_center()
-        .whitespace_nowrap()
-        .overflow_hidden()
         .font_family(font_family)
         .text_size(px(font_size))
         .font_weight(FontWeight::NORMAL)
-        .text_color(rgba(t.text_primary))
-        .child(render_inline_element(parsed))
-        .into_any_element()
+        .text_color(rgba(t.text_primary));
+    if natural_wrap {
+        el = el.min_h(px(row_height)).py(px(1.));
+    } else {
+        el = el
+            .h(px(row_height))
+            .flex()
+            .items_center()
+            .whitespace_nowrap()
+            .overflow_hidden();
+    }
+    el.child(render_inline_element(parsed, natural_wrap)).into_any_element()
 }
 
 #[cfg(test)]
@@ -1153,19 +1406,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn highlights_heading_and_inline_symbols_in_accent() {
-        let accent = 0x5477b8ff;
-        let fg = 0x30302fff;
-        let spans = markdown_symbol_spans("## Hello **world** and `code`", accent, fg);
-        // Leading `##` is accented.
-        assert_eq!(spans[0], (accent, 0, 2));
-        // `**` delimiters around `world` are accented.
-        let accented: Vec<&str> = spans
+    fn highlights_heading_and_inline_symbols_in_muted_with_accent_x_and_url() {
+        let muted = 0x868581ff;
+        let accent = 0xa9d0fbff;
+        let fg = 0x201f1cff;
+        let line = "## Hello **world** and `code`";
+        let spans = markdown_symbol_spans(line, muted, accent, fg);
+        assert_eq!(spans[0], (muted, 0, 2));
+        let muted_tokens: Vec<&str> = spans
+            .iter()
+            .filter(|&&(c, _, _)| c == muted)
+            .map(|&(_, a, b)| &line[a..b])
+            .collect();
+        assert_eq!(muted_tokens, vec!["##", "**", "**", "`", "`"]);
+
+        let task_line = "- [x] Done [link](https://example.com/a_b)";
+        let task_spans = markdown_symbol_spans(task_line, muted, accent, fg);
+        let accented: Vec<&str> = task_spans
             .iter()
             .filter(|&&(c, _, _)| c == accent)
-            .map(|&(_, a, b)| &"## Hello **world** and `code`"[a..b])
+            .map(|&(_, a, b)| &task_line[a..b])
             .collect();
-        assert_eq!(accented, vec!["##", "**", "**", "`", "`"]);
+        assert_eq!(accented, vec!["x", "https://example.com/a_b"]);
     }
 
     #[test]
@@ -1183,7 +1445,7 @@ mod tests {
         assert_eq!(parsed.text, "POST /preview?device_id=X");
         assert_eq!(parsed.highlights.len(), 1);
         let style = parsed.highlights[0].1;
-        assert_eq!(style.font_weight, Some(FontWeight::SEMIBOLD));
+        assert_eq!(style.font_weight, Some(FontWeight::MEDIUM));
         assert!(style.background_color.is_some());
         assert!(style.color.is_some());
     }
@@ -1211,13 +1473,14 @@ mod tests {
                 "Full network repository sync"
             ])
         );
-        let accent = 0x5477b8ff;
-        let fg = 0x30302fff;
-        let sep_spans = markdown_symbol_spans("|---|---|", accent, fg);
-        assert_eq!(sep_spans, vec![(accent, 0, 9)]);
-        let row_spans = markdown_symbol_spans("| A | B |", accent, fg);
+        let muted = 0x868581ff;
+        let accent = 0xa9d0fbff;
+        let fg = 0x201f1cff;
+        let sep_spans = markdown_symbol_spans("|---|---|", muted, accent, fg);
+        assert_eq!(sep_spans, vec![(muted, 0, 9)]);
+        let row_spans = markdown_symbol_spans("| A | B |", muted, accent, fg);
         assert_eq!(
-            row_spans.iter().filter(|&&(c, _, _)| c == accent).count(),
+            row_spans.iter().filter(|&&(c, _, _)| c == muted).count(),
             3
         );
     }

@@ -219,6 +219,50 @@ pub fn build_paper_syntax_theme(is_dark: bool) -> syntect::highlighting::Theme {
     }
 }
 
+/// Resolve a file extension or Markdown code-fence language identifier
+/// (e.g. `"rs"`, `"rust"`, `"typescript"`, `"rust,no_run"`) to a syntect syntax.
+fn resolve_syntax<'a>(
+    ss: &'a syntect::parsing::SyntaxSet,
+    lang: &str,
+) -> &'a syntect::parsing::SyntaxReference {
+    let token = lang
+        .trim()
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '{' || c == ';')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('.');
+    if token.is_empty() {
+        return ss.find_syntax_plain_text();
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower == "svg" {
+        return ss
+            .find_syntax_by_extension("xml")
+            .unwrap_or_else(|| ss.find_syntax_plain_text());
+    }
+    if let Some(s) = ss.find_syntax_by_token(&lower) {
+        return s;
+    }
+    let alias = match lower.as_str() {
+        "ts" | "typescript" | "tsx" | "jsx" | "mjs" | "cjs" => Some("js"),
+        "shell" | "zsh" | "fish" | "console" | "bash" => Some("sh"),
+        "py3" | "python3" => Some("py"),
+        "csharp" | "c#" => Some("cs"),
+        "c++" | "cxx" | "cc" | "hpp" => Some("cpp"),
+        "toml" | "conf" | "cfg" => Some("ini"),
+        "yml" => Some("yaml"),
+        "jsonc" | "json5" => Some("json"),
+        "dockerfile" => Some("sh"),
+        _ => None,
+    };
+    if let Some(a) = alias {
+        if let Some(s) = ss.find_syntax_by_token(a) {
+            return s;
+        }
+    }
+    ss.find_syntax_plain_text()
+}
+
 pub fn highlight_line_spans(
     text: &str,
     ext: &str,
@@ -227,11 +271,7 @@ pub fn highlight_line_spans(
 ) -> Vec<(u32, usize, usize)> {
     const MAX_ENTRIES: usize = 8192;
     static CACHE: OnceLock<Mutex<HashMap<u64, Vec<(u32, usize, usize)>>>> = OnceLock::new();
-    let effective_ext = if ext.eq_ignore_ascii_case("svg") {
-        "xml"
-    } else {
-        ext
-    };
+    let effective_ext = ext.trim();
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
     effective_ext.hash(&mut hasher);
@@ -250,9 +290,7 @@ pub fn highlight_line_spans(
     } else {
         PAPER_LIGHT_THEME.get_or_init(|| build_paper_syntax_theme(false))
     };
-    let syntax = ss
-        .find_syntax_by_extension(effective_ext)
-        .unwrap_or_else(|| ss.find_syntax_plain_text());
+    let syntax = resolve_syntax(ss, effective_ext);
     let theme_default = theme.settings.foreground;
     let mut h = syntect::easy::HighlightLines::new(syntax, theme);
     let Ok(ranges) = h.highlight_line(text, ss) else {
@@ -298,6 +336,12 @@ mod tests {
         assert_eq!(dark.name.as_deref(), Some("Paper Dark"));
         let spans = highlight_line_spans("fn main() { let x = \"hi\"; }", "rs", false, 0x30302fff);
         assert!(spans.len() > 2, "expected multiple highlighted spans");
+        let rust_name_spans =
+            highlight_line_spans("fn main() { let x = \"hi\"; }", "rust,no_run", false, 0x30302fff);
+        assert_eq!(spans, rust_name_spans, "expected 'rust' fence token to match 'rs'");
+        let ts_spans =
+            highlight_line_spans("const x = \"hello\";", "typescript", true, 0xd2d2ceff);
+        assert!(ts_spans.len() > 2, "expected typescript alias to highlight");
         let svg_spans = highlight_line_spans("<svg viewBox=\"0 0 24 24\">", "svg", false, 0x30302fff);
         assert!(svg_spans.len() > 2, "expected SVG to highlight as XML");
     }

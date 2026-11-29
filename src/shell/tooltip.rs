@@ -48,7 +48,7 @@ pub fn render_anchored_tooltip(
                     .items_center()
                     .justify_center()
                     .text_size(px(10.5))
-                    .text_color(rgba(t.text_muted))
+                    .text_color(rgba(t.text_faint))
                     .child(key),
             )
         });

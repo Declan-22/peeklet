@@ -8,7 +8,7 @@ pub const FONT_SERIF: &str = "Libre Baskerville";
 pub const FONT_TEXT: &str = "Google Sans Flex";
 
 /// Standard UI label weight for tabs and panel chrome (Google Sans Flex
-/// renders cleanly at regular weight; use SEMIBOLD for headings/emphasis).
+/// renders cleanly at regular weight; use MEDIUM for headings/emphasis).
 pub const WEIGHT_MEDIUM: FontWeight = FontWeight::NORMAL;
 
 // Fades an RGBA color's alpha byte in from transparent (0xRRGGBBAA colors).
@@ -64,8 +64,10 @@ pub struct Theme {
     pub text_faint: u32,
 
     // Accent & selection
+    pub accent_subtle: u32,
+    pub accent_fill: u32,
     pub accent: u32,
-    pub accent_text: u32,
+    pub accent_strong: u32,
     pub selection: u32,
 
     // Status
@@ -96,8 +98,10 @@ impl Theme {
             text_muted: p.text_muted,
             text_faint: p.text_faint,
 
+            accent_subtle: p.accent_subtle,
+            accent_fill: p.accent_fill,
             accent: p.accent,
-            accent_text: p.accent_text,
+            accent_strong: p.accent_strong,
             selection: p.selection,
 
             success: p.success,

@@ -237,6 +237,9 @@ impl RootView {
         let anchor = ed.selection_range().map(|(a, b)| if cur == a { b } else { a });
         let next = if is_checked { " " } else { "x" };
         ed.replace_char_range(abs_char, abs_char + 1, next, cur, anchor);
+        let key = format!("md-task-check-{line_no}");
+        self.seed_fade(&key, if is_checked { 1.0 } else { 0.0 });
+        self.animate_fade(&key, if is_checked { 0.0 } else { 1.0 }, cx);
         self.finish_md_edit(cx);
     }
 
@@ -525,6 +528,23 @@ pub(super) fn quote_pos_for_row(
     markdown::QuotePos {
         is_first: is_first_wrap_row && !prev_is_quote,
         is_last: is_last_wrap_row && !next_is_quote,
+    }
+}
+
+/// Compute whether a visual row is the first/last row inside a fenced code
+/// block so its top and bottom corners round cleanly.
+pub(super) fn code_pos_for_row(
+    ed: &EditorState,
+    line_no: usize,
+    is_first_wrap_row: bool,
+    is_last_wrap_row: bool,
+) -> markdown::QuotePos {
+    let prev_is_fence = line_no == 0 || markdown::is_fence_line(&ed.line_text(line_no - 1));
+    let next_is_fence =
+        line_no + 1 >= ed.len_lines() || markdown::is_fence_line(&ed.line_text(line_no + 1));
+    markdown::QuotePos {
+        is_first: is_first_wrap_row && prev_is_fence,
+        is_last: is_last_wrap_row && next_is_fence,
     }
 }
 

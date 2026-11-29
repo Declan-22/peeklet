@@ -1,4 +1,4 @@
-﻿//! Root view: top bar, middle row (left dock + tab bar/preview +
+//! Root view: top bar, middle row (left dock + tab bar/preview +
 //! right dock), bottom bar, menu overlay. Owns tabs, dock layout, menus,
 //! hover tweens, and drag-resize state.
 
@@ -26,11 +26,13 @@ use super::dropdown::AppMenu;
 use super::ink::{self, InkHistory, InkStroke};
 use super::markdown;
 use super::md_actions::{
-    ListEnterAction, list_enter_action, quote_pos_for_row, smart_backspace_pair, smart_type_char,
-    table_row_kind,
+    ListEnterAction, code_pos_for_row, list_enter_action, quote_pos_for_row, smart_backspace_pair,
+    smart_type_char, table_row_kind,
 };
-use super::media_io::{InkRenderCache, LoadedImage, bake_annotated_image, file_name_of};
-use super::media_view::CropHandle;
+use super::media_io::{
+    InkRenderCache, LoadedImage, PdfDocState, bake_annotated_image, file_name_of,
+};
+use super::media_view::{CropHandle, PdfSelection};
 use super::modals::{modal_button, settings_tab_button, settings_toggle};
 use super::panels::{DockSide, PanelKind};
 use super::svg_view;
@@ -86,6 +88,17 @@ pub(crate) const ACCEPTED_FILE_EXTENSIONS: &[&str] = &[
     "avi", "mkv", "webm", "m4v", "obj", "fbx", "gltf", "glb", "stl", "ply", "3ds", "dae",
     "blend",
 ];
+
+/// Fallback width estimate for a tab before its first layout pass measures it.
+pub(crate) const TAB_FALLBACK_WIDTH: f32 = 128.0;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TabReorderDrag {
+    pub tab_id: usize,
+    pub origin_x: f32,
+    pub offset_x: f32,
+    pub active: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MarkdownViewMode {
@@ -199,13 +212,24 @@ pub struct ProjectEntry {
     pub path: std::path::PathBuf,
     pub name: String,
     pub is_dir: bool,
+    pub is_expanded: bool,
+    pub has_visible_children: bool,
     pub depth: usize,
+    pub is_last: bool,
+    /// For each ancestor column `0..(depth - 1)`, whether that ancestor still
+    /// has a subsequent sibling so its vertical hierarchy guide continues.
+    pub ancestor_has_next: Vec<bool>,
 }
 
 const PREVIEW_FONT_SIZE: f32 = 15.0;
 const PREVIEW_LINE_HEIGHT: f32 = 24.0;
 const PREVIEW_TOP_PAD: f32 = 24.0;
+const PREVIEW_BOTTOM_PAD: f32 = 48.0;
 const CARET_HEIGHT: f32 = 17.0;
+
+fn content_height_for_rows(rows: usize) -> f32 {
+    rows as f32 * PREVIEW_LINE_HEIGHT + PREVIEW_TOP_PAD + PREVIEW_BOTTOM_PAD
+}
 /// Widest the text column ever gets; it stays centered in the viewport.
 const MAX_TEXT_WIDTH: f32 = 720.0;
 /// Smallest margin kept between the text column and the viewport edge.
@@ -269,11 +293,13 @@ pub(super) struct EditorWrapCache {
 /// to the exact subpixel with zero flexbox rounding drift.
 struct VisibleRow {
     text: String,
+    row_byte_start: usize,
     highlights: Vec<(std::ops::Range<usize>, HighlightStyle)>,
     buffer_line: usize,
     is_first_wrap_row: bool,
     is_last_wrap_row: bool,
     in_code_block: bool,
+    code_lang: Option<String>,
     /// Caret (x, height) within the row, if the cursor is here.
     caret: Option<(f32, f32)>,
     /// Selection x-range (px) within the row, if any overlaps it.
@@ -372,17 +398,27 @@ pub struct RootView {
     pub(super) recent_files: Vec<String>,
     project_root: Option<std::path::PathBuf>,
     project_expanded: HashSet<std::path::PathBuf>,
+    cached_project_entries: Rc<Vec<ProjectEntry>>,
     hovered_tab: Option<usize>,
     pub(crate) tab_scroll_offset: f32,
     tab_scroll_drag: Option<(f32, f32)>,
+    pub(crate) tab_reorder: Option<TabReorderDrag>,
+    pub(crate) tab_slide_offsets: HashMap<usize, f32>,
+    /// Last measured rendered width (px) of each tab, updated during paint.
+    pub(crate) tab_widths: Rc<std::cell::RefCell<HashMap<usize, f32>>>,
+    /// Last measured rendered width (px) of `#tab-viewport`, updated during paint.
+    pub(crate) tab_viewport_width: Rc<std::cell::Cell<f32>>,
+    tab_slide_animating: bool,
     pub(crate) hovered_close_tab: Option<usize>,
     pub(super) store: Store,
     pub(super) image_assets: HashMap<String, (Arc<gpui::Image>, u32, u32)>,
     pub(super) image_loading: HashSet<String>,
     pub(super) image_load_errors: HashSet<String>,
-    pub(super) pdf_assets: HashMap<String, Vec<LoadedImage>>,
+    pub(super) pdf_docs: HashMap<String, PdfDocState>,
     pub(super) pdf_loading: HashSet<String>,
     pub(super) pdf_load_errors: HashSet<String>,
+    pub(super) pdf_selection: Option<PdfSelection>,
+    pub(super) pdf_page_bounds: Rc<std::cell::RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
     pub(super) image_zoom: f32,
     pub(super) image_zoom_target: f32,
     pub(super) image_pan: (f32, f32),
@@ -470,6 +506,12 @@ pub struct RootView {
     pub(super) editor_version: u64,
     pub(super) cached_wrap: Option<Rc<EditorWrapCache>>,
     cached_wrap_key: (usize, u64, u32),
+    cached_split_wrap: Option<Rc<EditorWrapCache>>,
+    cached_split_wrap_key: (usize, u64, u32, u8),
+    /// Cached `(line_no, fence_language)` for all fenced code block delimiters
+    /// in the active Markdown document, rebuilt only on `(active_tab, editor_version)`.
+    cached_fence_lines: Rc<Vec<(usize, Option<String>)>>,
+    cached_fence_key: (usize, u64),
     /// Preview focus follows the active tab.
     pub focus: FocusHandle,
     /// Instant of the last cursor move or edit; resets the 530ms blink phase
@@ -627,8 +669,14 @@ impl RootView {
             .as_deref()
             .map(MarkdownFont::from_str)
             .unwrap_or(MarkdownFont::Sans);
-        let project_root = None;
-        let project_expanded = HashSet::new();
+        let project_root = store
+            .get("project.root")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_dir());
+        let mut project_expanded = HashSet::new();
+        if let Some(root_path) = &project_root {
+            project_expanded.insert(root_path.clone());
+        }
 
         let mut view = Self {
             tabs,
@@ -645,17 +693,25 @@ impl RootView {
             recent_files,
             project_root,
             project_expanded,
+            cached_project_entries: Rc::new(Vec::new()),
             hovered_tab: None,
             tab_scroll_offset: 0.0,
             tab_scroll_drag: None,
+            tab_reorder: None,
+            tab_slide_offsets: HashMap::new(),
+            tab_widths: Rc::new(std::cell::RefCell::new(HashMap::new())),
+            tab_viewport_width: Rc::new(std::cell::Cell::new(0.0)),
+            tab_slide_animating: false,
             hovered_close_tab: None,
             store,
             image_assets: HashMap::new(),
             image_loading: HashSet::new(),
             image_load_errors: HashSet::new(),
-            pdf_assets: HashMap::new(),
+            pdf_docs: HashMap::new(),
             pdf_loading: HashSet::new(),
             pdf_load_errors: HashSet::new(),
+            pdf_selection: None,
+            pdf_page_bounds: Rc::new(std::cell::RefCell::new(HashMap::new())),
             image_zoom: 1.0,
             image_zoom_target: 1.0,
             image_pan: (0.0, 0.0),
@@ -699,6 +755,10 @@ impl RootView {
             editor_version: 0,
             cached_wrap: None,
             cached_wrap_key: (usize::MAX, 0, 0),
+            cached_split_wrap: None,
+            cached_split_wrap_key: (usize::MAX, 0, 0, 0),
+            cached_fence_lines: Rc::new(Vec::new()),
+            cached_fence_key: (usize::MAX, 0),
             focus: cx.focus_handle(),
             caret_blink_epoch: Instant::now(),
             last_caret_visible: true,
@@ -750,6 +810,7 @@ impl RootView {
             cursor_trail: Vec::new(),
         };
         view.dirty_tabs = dirty_restored;
+        view.rebuild_project_entries();
         // Restore the ink colour and size settings.
         if let Some(v) = view.store.get("ink.pen.color").and_then(|v| v.parse::<u32>().ok()) {
             view.ink_pen_color = v;
@@ -1051,6 +1112,26 @@ impl RootView {
 
     fn handle_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let mods = &ev.keystroke.modifiers;
+        // Tab cycling (`Ctrl Tab` / `Ctrl Shift Tab` / `Ctrl PageUp` / `Ctrl PageDown`)
+        // works across all tab types (images, markdown, code, etc.).
+        if (mods.control || mods.platform) && !mods.alt {
+            match ev.keystroke.key.as_str() {
+                "tab" => {
+                    let dir = if mods.shift { -1 } else { 1 };
+                    self.cycle_tab(dir, window, cx);
+                    return;
+                }
+                "pagedown" if !mods.shift => {
+                    self.cycle_tab(1, window, cx);
+                    return;
+                }
+                "pageup" if !mods.shift => {
+                    self.cycle_tab(-1, window, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
         // Image viewer tool shortcuts (`1`–`6`, plus `Escape` / `Enter` in crop mode).
         if self.active_is_image() && !self.settings_open && self.close_confirm.is_none() {
             let no_mods = !mods.control && !mods.platform && !mods.alt && !mods.shift;
@@ -1105,6 +1186,12 @@ impl RootView {
         if (mods.control || mods.platform) && !mods.alt {
             match ev.keystroke.key.as_str() {
                 "c" => {
+                    if self.active_is_pdf() {
+                        if let Some(text) = self.pdf_selected_text() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                        return;
+                    }
                     if let Some(ed) = self.active_editor_mut() {
                         if let Some(text) = ed.selected_text() {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -1145,6 +1232,10 @@ impl RootView {
                     return;
                 }
                 "a" => {
+                    if self.active_is_pdf() {
+                        self.pdf_select_all(cx);
+                        return;
+                    }
                     if let Some(ed) = self.active_editor_mut() {
                         ed.select_all();
                         self.reset_caret_blink();
@@ -1431,7 +1522,7 @@ impl RootView {
     }
 
     fn scroll_max_for_geometry(&self, view_h: f32, thumb_height: f32) -> f32 {
-        let total_h = self.scroll_content_rows as f32 * PREVIEW_LINE_HEIGHT;
+        let total_h = content_height_for_rows(self.scroll_content_rows);
         let _ = thumb_height;
         (total_h - view_h).max(0.0)
     }
@@ -1477,7 +1568,7 @@ impl RootView {
         let (buffer_line, row_start, row_end) = if geo.measure == f32::MAX {
             // Unwrapped: visual rows map 1-to-1 to buffer lines in O(1).
             let total_rows = ed.len_lines().max(1);
-            let total_h = total_rows as f32 * PREVIEW_LINE_HEIGHT;
+            let total_h = content_height_for_rows(total_rows);
             let max = (total_h - view_h).max(0.0);
             let offset = self.scroll_offset.min(max);
             let content_y = y_view + offset;
@@ -1490,7 +1581,7 @@ impl RootView {
             if wrap.rows.is_empty() {
                 return;
             }
-            let total_h = wrap.rows.len() as f32 * PREVIEW_LINE_HEIGHT;
+            let total_h = content_height_for_rows(self.scroll_content_rows.max(wrap.rows.len()));
             let max = (total_h - view_h).max(0.0);
             let offset = self.scroll_offset.min(max);
             let content_y = y_view + offset;
@@ -1976,6 +2067,14 @@ impl RootView {
         self.fades.get(key).copied().unwrap_or(0.0)
     }
 
+    pub fn fade_or(&self, key: &str, default: f32) -> f32 {
+        self.fades.get(key).copied().unwrap_or(default)
+    }
+
+    pub fn seed_fade(&mut self, key: &str, value: f32) {
+        self.fades.entry(key.to_string()).or_insert(value);
+    }
+
     // Tweens a named fade toward the target (0 or 1). A single ticker per
     // key eases exponentially toward whatever the pending target is, so
     // rapid hover in/out never fights itself.
@@ -2033,13 +2132,85 @@ impl RootView {
         }
     }
 
+    pub fn tab_width_of(&self, tab_id: usize) -> f32 {
+        self.tab_widths
+            .borrow()
+            .get(&tab_id)
+            .copied()
+            .unwrap_or(TAB_FALLBACK_WIDTH)
+    }
+
+    pub fn total_tabs_width(&self) -> f32 {
+        let map = self.tab_widths.borrow();
+        self.tabs
+            .iter()
+            .map(|t| map.get(&t.id).copied().unwrap_or(TAB_FALLBACK_WIDTH))
+            .sum::<f32>()
+            + 16.0
+    }
+
+    pub fn max_tab_scroll(&self, viewport_w: f32) -> f32 {
+        (self.total_tabs_width() - viewport_w).max(0.0)
+    }
+
+    pub fn scroll_tabs(&mut self, delta: f32, viewport_w: f32, cx: &mut Context<Self>) {
+        let max = self.max_tab_scroll(viewport_w);
+        let next = (self.tab_scroll_offset + delta).clamp(0.0, max);
+        if (next - self.tab_scroll_offset).abs() > 0.01 {
+            self.tab_scroll_offset = next;
+            cx.notify();
+        }
+    }
+
+    pub fn ensure_tab_visible(&mut self, idx: usize, viewport_w: f32) {
+        let map = self.tab_widths.borrow();
+        let left: f32 = self
+            .tabs
+            .iter()
+            .take(idx)
+            .map(|t| map.get(&t.id).copied().unwrap_or(TAB_FALLBACK_WIDTH))
+            .sum();
+        let w = self
+            .tabs
+            .get(idx)
+            .and_then(|t| map.get(&t.id).copied())
+            .unwrap_or(TAB_FALLBACK_WIDTH);
+        drop(map);
+        let right = left + w + 16.0;
+        let max = self.max_tab_scroll(viewport_w);
+        if left < self.tab_scroll_offset {
+            self.tab_scroll_offset = left.clamp(0.0, max);
+        } else if right > self.tab_scroll_offset + viewport_w {
+            self.tab_scroll_offset = (right - viewport_w).clamp(0.0, max);
+        }
+    }
+
+    pub fn cycle_tab(&mut self, dir: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.tabs.len();
+        if n <= 1 {
+            return;
+        }
+        let next = (self.active_tab as isize + dir).rem_euclid(n as isize) as usize;
+        let tab_id = self.tabs[next].id;
+        self.activate_tab(tab_id, cx);
+        let measured = self.tab_viewport_width.get();
+        let tab_vp = if measured > 1.0 {
+            measured
+        } else {
+            (window.viewport_size().width.as_f32() - 380.0).max(160.0)
+        };
+        self.ensure_tab_visible(next, tab_vp);
+        cx.notify();
+    }
+
     pub fn begin_tab_scroll(&mut self, x: f32) {
         self.tab_scroll_drag = Some((x, self.tab_scroll_offset));
     }
 
-    pub fn update_tab_scroll(&mut self, x: f32, cx: &mut Context<Self>) {
+    pub fn update_tab_scroll(&mut self, x: f32, viewport_w: f32, cx: &mut Context<Self>) {
         let Some((start_x, start_offset)) = self.tab_scroll_drag else { return };
-        self.tab_scroll_offset = (start_offset + start_x - x).max(0.0);
+        let max = self.max_tab_scroll(viewport_w);
+        self.tab_scroll_offset = (start_offset + start_x - x).clamp(0.0, max);
         cx.notify();
     }
 
@@ -2047,6 +2218,125 @@ impl RootView {
         if self.tab_scroll_drag.take().is_some() {
             cx.notify();
         }
+    }
+
+    pub fn begin_tab_reorder(&mut self, tab_id: usize, x: f32, cx: &mut Context<Self>) {
+        self.tab_reorder = Some(TabReorderDrag {
+            tab_id,
+            origin_x: x,
+            offset_x: 0.0,
+            active: false,
+        });
+        cx.notify();
+    }
+
+    pub fn update_tab_reorder(&mut self, x: f32, cx: &mut Context<Self>) {
+        let Some(mut drag) = self.tab_reorder else {
+            return;
+        };
+        let dx = x - drag.origin_x;
+        if !drag.active {
+            if dx.abs() < 6.0 {
+                return;
+            }
+            drag.active = true;
+        }
+        drag.offset_x = dx;
+
+        let Some(mut idx) = self.tabs.iter().position(|t| t.id == drag.tab_id) else {
+            self.tab_reorder = None;
+            return;
+        };
+        let dragged_w = self.tab_width_of(drag.tab_id);
+        let mut swapped = false;
+        while idx + 1 < self.tabs.len() {
+            let neighbor_id = self.tabs[idx + 1].id;
+            let neighbor_w = self.tab_width_of(neighbor_id);
+            if drag.offset_x <= neighbor_w * 0.5 {
+                break;
+            }
+            self.tabs.swap(idx, idx + 1);
+            if self.active_tab == idx {
+                self.active_tab = idx + 1;
+            } else if self.active_tab == idx + 1 {
+                self.active_tab = idx;
+            }
+            *self.tab_slide_offsets.entry(neighbor_id).or_insert(0.0) += dragged_w;
+            drag.origin_x += neighbor_w;
+            drag.offset_x -= neighbor_w;
+            idx += 1;
+            swapped = true;
+        }
+        while idx > 0 {
+            let neighbor_id = self.tabs[idx - 1].id;
+            let neighbor_w = self.tab_width_of(neighbor_id);
+            if drag.offset_x >= -neighbor_w * 0.5 {
+                break;
+            }
+            self.tabs.swap(idx, idx - 1);
+            if self.active_tab == idx {
+                self.active_tab = idx - 1;
+            } else if self.active_tab == idx - 1 {
+                self.active_tab = idx;
+            }
+            *self.tab_slide_offsets.entry(neighbor_id).or_insert(0.0) -= dragged_w;
+            drag.origin_x -= neighbor_w;
+            drag.offset_x += neighbor_w;
+            idx -= 1;
+            swapped = true;
+        }
+        self.tab_reorder = Some(drag);
+        if swapped {
+            self.animate_tab_slides(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn end_tab_reorder(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = self.tab_reorder.take() {
+            if !drag.active {
+                // Click-and-release without dragging: activate the tab now.
+                self.activate_tab(drag.tab_id, cx);
+            } else if drag.offset_x.abs() > 0.5 {
+                // Released after dragging: smoothly slide into the new slot
+                // without changing which tab is active.
+                *self.tab_slide_offsets.entry(drag.tab_id).or_insert(0.0) += drag.offset_x;
+                self.animate_tab_slides(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn animate_tab_slides(&mut self, cx: &mut Context<Self>) {
+        if self.tab_slide_animating {
+            return;
+        }
+        self.tab_slide_animating = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+                let mut done = false;
+                let alive = this
+                    .update(cx, |root, cx| {
+                        root.tab_slide_offsets.retain(|_, v| {
+                            *v *= 0.70;
+                            v.abs() >= 0.4
+                        });
+                        if root.tab_slide_offsets.is_empty() {
+                            root.tab_slide_animating = false;
+                            done = true;
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive || done {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     // ----- panels -----
@@ -2099,6 +2389,24 @@ impl RootView {
             DockSide::Right => {
                 self.visible_right =
                     if self.visible_right == Some(kind) { None } else { Some(kind) };
+            }
+        }
+        self.save_layout();
+        cx.notify();
+    }
+
+    /// Switch the sidebar to `kind` (opening the sidebar if currently closed),
+    /// without collapsing it if `kind` is already active.
+    pub fn select_sidebar_panel(&mut self, kind: PanelKind, cx: &mut Context<Self>) {
+        match Self::dock_of(kind) {
+            DockSide::Left => {
+                self.visible_left = Some(kind);
+                if self.left_sidebar_target < 1.0 {
+                    self.animate_left_sidebar(1.0, cx);
+                }
+            }
+            DockSide::Right => {
+                self.visible_right = Some(kind);
             }
         }
         self.save_layout();
@@ -2305,19 +2613,50 @@ impl RootView {
         }
     }
 
-    pub(crate) fn pdf_page_assets(&self) -> Vec<(Arc<gpui::Image>, u32, u32)> {
+    pub(crate) fn pdf_page_assets(&self) -> (Vec<(Option<Arc<gpui::RenderImage>>, f32, f32)>, usize) {
         self.tabs
             .get(self.active_tab)
             .and_then(|tab| tab.path.as_deref())
-            .and_then(|path| self.pdf_assets.get(path))
-            .map(|pages| pages.iter().map(|page| (page.image.clone(), page.width, page.height)).collect())
-            .unwrap_or_default()
+            .and_then(|path| self.pdf_docs.get(path))
+            .map(|doc| {
+                let pages = doc
+                    .page_sizes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(w, h))| {
+                        let img = doc
+                            .thumbnails
+                            .get(i)
+                            .and_then(|p| p.as_ref().map(|r| r.image.clone()))
+                            .or_else(|| doc.pages.get(&i).map(|r| r.image.clone()));
+                        (img, w, h)
+                    })
+                    .collect();
+                (pages, doc.active_page)
+            })
+            .unwrap_or_else(|| (Vec::new(), 0))
     }
 
-    pub fn project_entries(&self) -> Vec<ProjectEntry> {
-        fn collect(root: &RootView, dir: &std::path::Path, depth: usize, out: &mut Vec<ProjectEntry>) {
-            if depth >= 5 { return; }
-            let Ok(read_dir) = std::fs::read_dir(dir) else { return; };
+    pub fn active_tab_path(&self) -> Option<&str> {
+        self.tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.path.as_deref())
+    }
+
+    fn rebuild_project_entries(&mut self) {
+        fn collect(
+            root: &RootView,
+            dir: &std::path::Path,
+            depth: usize,
+            ancestors: &[bool],
+            out: &mut Vec<ProjectEntry>,
+        ) {
+            if depth >= 8 {
+                return;
+            }
+            let Ok(read_dir) = std::fs::read_dir(dir) else {
+                return;
+            };
             let mut entries: Vec<_> = read_dir
                 .filter_map(Result::ok)
                 .filter(|entry| {
@@ -2330,25 +2669,43 @@ impl RootView {
                 let is_file = entry.file_type().map(|kind| !kind.is_dir()).unwrap_or(true);
                 (is_file, entry.file_name())
             });
-            for entry in entries {
+            let total = entries.len();
+            for (idx, entry) in entries.into_iter().enumerate() {
                 let path = entry.path();
                 let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+                let is_last = idx + 1 == total;
+                let is_expanded = is_dir && root.project_expanded.contains(&path);
+                let my_idx = out.len();
                 out.push(ProjectEntry {
                     name: entry.file_name().to_string_lossy().into_owned(),
                     path: path.clone(),
                     is_dir,
+                    is_expanded,
+                    has_visible_children: false,
                     depth,
+                    is_last,
+                    ancestor_has_next: ancestors.to_vec(),
                 });
-                if is_dir && root.project_expanded.contains(&path) {
-                    collect(root, &path, depth + 1, out);
+                if is_expanded {
+                    let before = out.len();
+                    let mut next_ancestors = ancestors.to_vec();
+                    if depth >= 1 {
+                        next_ancestors.push(!is_last);
+                    }
+                    collect(root, &path, depth + 1, &next_ancestors, out);
+                    out[my_idx].has_visible_children = out.len() > before;
                 }
             }
         }
         let mut entries = Vec::new();
         if let Some(project_root) = &self.project_root {
-            collect(self, project_root, 0, &mut entries);
+            collect(self, project_root, 0, &[], &mut entries);
         }
-        entries
+        self.cached_project_entries = Rc::new(entries);
+    }
+
+    pub fn project_entries(&self) -> Rc<Vec<ProjectEntry>> {
+        self.cached_project_entries.clone()
     }
 
     pub fn project_root_name(&self) -> Option<String> {
@@ -2359,16 +2716,19 @@ impl RootView {
     }
 
     pub fn set_project_folder(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.store.set("project.root", &path.to_string_lossy());
         self.project_root = Some(path.clone());
         self.project_expanded.clear();
         self.project_expanded.insert(path);
-        cx.notify();
+        self.rebuild_project_entries();
+        self.select_sidebar_panel(PanelKind::Files, cx);
     }
 
     pub fn toggle_project_folder(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
         if !self.project_expanded.insert(path.clone()) {
             self.project_expanded.remove(&path);
         }
+        self.rebuild_project_entries();
         cx.notify();
     }
 
@@ -2665,6 +3025,27 @@ impl RootView {
             return Some(vec![dims, kind, size_str]);
         }
 
+        if viewer_kind(path) == ViewerKind::Pdf {
+            let mut parts = Vec::new();
+            if let Some(p) = path {
+                if let Some(doc) = self.pdf_docs.get(p) {
+                    let count = doc.meta.page_count.max(doc.page_sizes.len());
+                    if count > 0 {
+                        parts.push(format!("Page {} / {}", doc.active_page + 1, count));
+                    }
+                    if !doc.meta.version.is_empty() {
+                        parts.push(format!("PDF {}", doc.meta.version));
+                    } else {
+                        parts.push("PDF".to_string());
+                    }
+                } else {
+                    parts.push("PDF".to_string());
+                }
+            }
+            parts.push(size_str);
+            return Some(parts);
+        }
+
         let id = tab.id;
         let ed = self.editors.get(&id)?;
         let (line, byte) = ed.cursor_line_byte();
@@ -2820,7 +3201,7 @@ impl RootView {
         cx.notify();
     }
 
-    fn drag_to(&mut self, x: f32, cx: &mut Context<Self>) {
+    pub(crate) fn drag_to(&mut self, x: f32, cx: &mut Context<Self>) {
         if let Some((side, last, max_total)) = self.drag {
             let dx = x - last;
             match side {
@@ -2859,11 +3240,12 @@ impl RootView {
         if (self.md_split_ratio - ratio).abs() > 1e-4 {
             self.md_split_ratio = ratio;
             self.cached_wrap_key = (usize::MAX, 0, 0);
+            self.cached_split_wrap_key = (usize::MAX, 0, 0, 0);
             cx.notify();
         }
     }
 
-    fn end_drag(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn end_drag(&mut self, cx: &mut Context<Self>) {
         self.release_ink_slider(cx);
         let was_split = std::mem::take(&mut self.md_split_dragging);
         let was_scroll_x = self.scroll_x_drag.take().is_some();
@@ -2888,7 +3270,7 @@ impl RootView {
 
     fn scrollbar_thumb_height(&self, window: &mut Window) -> f32 {
         let track_h = Self::viewport_h(window);
-        let total_h = self.scroll_content_rows as f32 * PREVIEW_LINE_HEIGHT;
+        let total_h = content_height_for_rows(self.scroll_content_rows);
         (track_h / total_h.max(1.0) * track_h)
             .max(24.0)
             .min(track_h)
@@ -2900,6 +3282,7 @@ impl RootView {
         &mut self,
         root: WeakEntity<RootView>,
         wrap_cache: Option<Rc<EditorWrapCache>>,
+        split_wrap_cache: Option<Rc<EditorWrapCache>>,
         focus: FocusHandle,
         geo: &PreviewGeometry,
         window: &mut Window,
@@ -2964,20 +3347,29 @@ impl RootView {
         self.last_caret_visible = caret_visible_now;
         let show_caret = caret_visible_now && !has_selection;
 
-        let total_rows = match (&wrap_cache, ed) {
+        let left_total_rows = match (&wrap_cache, ed) {
             (Some(wrap), _) => wrap.rows.len().max(1),
             (None, Some(e)) => e.len_lines().max(1),
             (None, None) => 1,
         };
+        let right_total_rows = if md_mode == MarkdownViewMode::Split {
+            split_wrap_cache
+                .as_ref()
+                .map(|w| w.rows.len().max(1))
+                .unwrap_or(left_total_rows)
+        } else {
+            0
+        };
+        let total_rows = left_total_rows.max(right_total_rows).max(1);
 
         // Scrollbar geometry (Zed-style: thick low-opacity thumb + a 2px
         // accent line at the cursor row).
         let view_h = Self::viewport_h(window);
-        let total_h = total_rows as f32 * PREVIEW_LINE_HEIGHT;
+        let total_h = content_height_for_rows(total_rows);
         let offset = self.scroll_offset.min((total_h - view_h).max(0.0));
         let start_row = (offset / PREVIEW_LINE_HEIGHT).floor() as usize;
         let visible_count = (view_h / PREVIEW_LINE_HEIGHT).ceil() as usize + 2;
-        let end_row = (start_row + visible_count).min(total_rows);
+        let end_row = (start_row + visible_count).min(left_total_rows);
         let top_offset = offset - start_row as f32 * PREVIEW_LINE_HEIGHT;
         let show_scroll = total_h > view_h;
         let max_x = if geo.measure == f32::MAX {
@@ -3051,29 +3443,60 @@ impl RootView {
         // Build only the rows currently visible in the viewport: syntax
         // highlighting and glyph shaping never run for off-screen lines.
         let primary_hsla = Hsla::from(rgba(t.text_primary));
-        let mut visible_rows: Vec<VisibleRow> = Vec::with_capacity(end_row.saturating_sub(start_row));
-        if let Some(ed) = ed {
-            // Track fenced code block state up to the first visible line when
-            // rendering Markdown preview (Split or Stacked).
-            let mut in_code_block = false;
-            if md_mode != MarkdownViewMode::Plain && start_row < end_row {
-                let first_buf_line = if let Some(wrap) = &wrap_cache {
-                    wrap.rows.get(start_row).map(|r| r.0).unwrap_or(0)
-                } else {
-                    start_row
-                };
-                for l in 0..first_buf_line.min(ed.len_lines()) {
-                    if markdown::is_fence_line(&ed.line_text(l)) {
-                        in_code_block = !in_code_block;
+        // Build or reuse the O(log F) fence line index once per edit so scrolling
+        // never scans lines `0..first_buf_line` on every frame.
+        let fence_lines: Rc<Vec<(usize, Option<String>)>> = if md_mode != MarkdownViewMode::Plain {
+            let key = (self.active_tab, self.editor_version);
+            if self.cached_fence_key == key {
+                self.cached_fence_lines.clone()
+            } else {
+                let mut fences = Vec::new();
+                if let Some(ed_ref) = ed {
+                    for l in 0..ed_ref.len_lines() {
+                        let lt = ed_ref.line_text(l);
+                        if markdown::is_fence_line(&lt) {
+                            fences.push((l, markdown::fence_language(&lt)));
+                        }
                     }
                 }
+                let rc = Rc::new(fences);
+                self.cached_fence_lines = rc.clone();
+                self.cached_fence_key = key;
+                rc
             }
+        } else {
+            Rc::new(Vec::new())
+        };
+        let fence_state_before = |line: usize| -> (bool, Option<String>) {
+            let count = fence_lines.partition_point(|(l, _)| *l < line);
+            if count % 2 == 1 {
+                (true, fence_lines[count - 1].1.clone())
+            } else {
+                (false, None)
+            }
+        };
+
+        let mut visible_rows: Vec<VisibleRow> = Vec::with_capacity(end_row.saturating_sub(start_row));
+        if let Some(ed) = ed {
+            // O(log F) lookup of fenced code block state before the first visible line.
+            let (mut in_code_block, mut code_block_lang) =
+                if md_mode != MarkdownViewMode::Plain && start_row < end_row {
+                    let first_buf_line = if let Some(wrap) = &wrap_cache {
+                        wrap.rows.get(start_row).map(|r| r.0).unwrap_or(0)
+                    } else {
+                        start_row
+                    };
+                    fence_state_before(first_buf_line)
+                } else {
+                    (false, None)
+                };
 
             let mut cached_line_no: Option<usize> = None;
             let mut cached_line_text = String::new();
             let mut cached_spans: Vec<(u32, usize, usize)> = Vec::new();
             let mut cached_sel_bytes: Option<(usize, usize)> = None;
             let mut cached_in_code_block = in_code_block;
+            let mut cached_code_lang = code_block_lang.clone();
             let mut caret_placed = false;
 
             for row_idx in start_row..end_row {
@@ -3097,13 +3520,26 @@ impl RootView {
                     if md_mode != MarkdownViewMode::Plain {
                         if markdown::is_fence_line(&cached_line_text) {
                             cached_in_code_block = in_code_block;
-                            in_code_block = !in_code_block;
+                            cached_code_lang = None;
+                            if in_code_block {
+                                in_code_block = false;
+                                code_block_lang = None;
+                            } else {
+                                in_code_block = true;
+                                code_block_lang = markdown::fence_language(&cached_line_text);
+                            }
                         } else {
                             cached_in_code_block = in_code_block;
+                            cached_code_lang = code_block_lang.clone();
                         }
                     }
                     cached_spans = if is_markdown {
-                        markdown::markdown_symbol_spans(&cached_line_text, t.accent, t.text_primary)
+                        markdown::markdown_symbol_spans(
+                            &cached_line_text,
+                            t.text_faint,
+                            t.accent,
+                            t.text_primary,
+                        )
                     } else if highlight {
                         highlight_line_spans(&cached_line_text, &preview_ext, is_dark, t.text_primary)
                     } else {
@@ -3154,7 +3590,7 @@ impl RootView {
                             primary_hsla,
                             PREVIEW_FONT_SIZE,
                             FontWeight::NORMAL,
-                            if is_code {
+                            if is_code || in_code_block {
                                 crate::theme::FONT_MONO
                             } else if is_markdown {
                                 self.md_font.family()
@@ -3185,11 +3621,13 @@ impl RootView {
 
                 visible_rows.push(VisibleRow {
                     text: row_slice.to_string(),
+                    row_byte_start: row_rs,
                     highlights,
                     buffer_line,
                     is_first_wrap_row: row_rs == 0,
                     is_last_wrap_row: row_re >= cached_line_text.len(),
                     in_code_block: cached_in_code_block,
+                    code_lang: cached_code_lang.clone(),
                     caret,
                     sel_px,
                 });
@@ -3197,117 +3635,131 @@ impl RootView {
         } else {
             visible_rows.push(VisibleRow {
                 text: String::new(),
+                row_byte_start: 0,
                 highlights: Vec::new(),
                 buffer_line: 0,
                 is_first_wrap_row: true,
                 is_last_wrap_row: true,
                 in_code_block: false,
+                code_lang: None,
                 caret: Some((0.0, CARET_HEIGHT)),
                 sel_px: None,
             });
         }
 
-        // In Split mode, prepare the right-hand rendered Markdown preview rows
-        // (grouping contiguous Markdown table lines into proper bordered tables)
-        // before `visible_rows` is consumed by the left-hand editor column.
+        // In Split mode, virtualize the right-hand rendered Markdown preview
+        // from `split_wrap_cache` (wrapped independently to the right pane's
+        // own width) over the exact same `start_row..right_end_row` slice as
+        // the left pane so both sides scroll together in lockstep at 60fps
+        // with zero text overlap.
         let split_preview_rows: Option<Vec<gpui::AnyElement>> = if md_mode == MarkdownViewMode::Split {
-            let mut elements: Vec<gpui::AnyElement> = Vec::with_capacity(visible_rows.len());
-            let mut idx = 0usize;
-            while idx < visible_rows.len() {
-                let row = &visible_rows[idx];
-                if let Some(ed_ref) = ed {
-                    let kind = table_row_kind(ed_ref, row.buffer_line);
-                    if kind == markdown::TableRowKind::Header && row.is_first_wrap_row {
-                        let header_line = ed_ref.line_text(row.buffer_line);
-                        let mut body_lines: Vec<String> = Vec::new();
-                        let mut end_line = row.buffer_line + 1; // separator
-                        let mut scan = row.buffer_line + 2;
-                        while scan < ed_ref.len_lines() {
-                            let l = ed_ref.line_text(scan);
-                            if markdown::parse_table_cells(&l).is_some()
-                                && !markdown::is_table_separator(&l)
-                            {
-                                body_lines.push(l);
-                                end_line = scan;
-                                scan += 1;
+            if let (Some(ed_ref), Some(sw)) = (ed, split_wrap_cache.as_ref()) {
+                let right_end = (start_row + visible_count).min(sw.rows.len());
+                let mut elements: Vec<gpui::AnyElement> =
+                    Vec::with_capacity(right_end.saturating_sub(start_row));
+                let first_buf = sw.rows.get(start_row).map(|r| r.0).unwrap_or(0);
+                let (mut in_fence, mut fence_lang) = fence_state_before(first_buf);
+                let mut last_checked_buf: Option<usize> = None;
+                let mut cached_full = String::new();
+                for r_idx in start_row..right_end {
+                    let (buf_line, rs, re) = sw.rows[r_idx];
+                    let is_first = r_idx == 0 || sw.rows[r_idx - 1].0 != buf_line;
+                    let is_last = r_idx + 1 >= sw.rows.len() || sw.rows[r_idx + 1].0 != buf_line;
+                    if last_checked_buf != Some(buf_line) {
+                        cached_full = ed_ref.line_text(buf_line);
+                        if markdown::is_fence_line(&cached_full) {
+                            if in_fence {
+                                in_fence = false;
+                                fence_lang = None;
                             } else {
-                                break;
+                                in_fence = true;
+                                fence_lang = markdown::fence_language(&cached_full);
                             }
                         }
-                        let header_cells =
-                            markdown::parse_table_cells(&header_line).unwrap_or_default();
-                        let body_cells: Vec<Vec<&str>> = body_lines
-                            .iter()
-                            .filter_map(|l| markdown::parse_table_cells(l))
-                            .collect();
-                        elements.push(markdown::render_markdown_table(
-                            &header_cells,
-                            &body_cells,
-                            PREVIEW_FONT_SIZE,
-                            self.md_font.family(),
-                            &t,
-                        ));
-                        while idx < visible_rows.len() && visible_rows[idx].buffer_line <= end_line {
-                            idx += 1;
+                        last_checked_buf = Some(buf_line);
+                    }
+                    let is_fence = markdown::is_fence_line(&cached_full);
+                    let line_in_code = in_fence && !is_fence;
+                    let rs = rs.min(cached_full.len());
+                    let re = re.min(cached_full.len());
+                    let row_slice = &cached_full[rs..re];
+
+                    if !line_in_code && !is_fence && cached_full.contains('|') {
+                        let kind = table_row_kind(ed_ref, buf_line);
+                        if kind != markdown::TableRowKind::None {
+                            elements.push(markdown::render_markdown_table_line(
+                                &cached_full,
+                                kind,
+                                is_first,
+                                PREVIEW_LINE_HEIGHT,
+                                PREVIEW_FONT_SIZE,
+                                self.md_font.family(),
+                                &t,
+                            ));
+                            continue;
                         }
-                        continue;
                     }
-                    if kind != markdown::TableRowKind::None {
-                        let full_line = ed_ref.line_text(row.buffer_line);
-                        elements.push(markdown::render_markdown_table_line(
-                            &full_line,
-                            kind,
-                            row.is_first_wrap_row,
-                            PREVIEW_LINE_HEIGHT,
-                            PREVIEW_FONT_SIZE,
-                            self.md_font.family(),
-                            &t,
-                        ));
-                        idx += 1;
-                        continue;
-                    }
-                }
-                let full_line = ed
-                    .filter(|e| row.buffer_line < e.len_lines())
-                    .map(|e| e.line_text(row.buffer_line))
-                    .unwrap_or_default();
-                let q_pos = ed
-                    .map(|e| {
-                        quote_pos_for_row(
-                            e,
-                            row.buffer_line,
-                            row.is_first_wrap_row,
-                            row.is_last_wrap_row,
-                        )
-                    })
-                    .unwrap_or_default();
-                let task_cb: Option<Box<dyn Fn(&mut Window, &mut App)>> =
-                    if row.is_first_wrap_row && markdown::parse_task_line(&full_line).is_some() {
-                        let root_weak = cx.entity().downgrade();
-                        let target_line = row.buffer_line;
-                        Some(Box::new(move |_, cx| {
-                            let _ = root_weak.update(cx, |root, cx| {
-                                root.md_toggle_task_at_line(target_line, cx);
-                            });
-                        }))
+
+                    let q_pos = if line_in_code {
+                        code_pos_for_row(ed_ref, buf_line, is_first, is_last)
+                    } else {
+                        quote_pos_for_row(ed_ref, buf_line, is_first, is_last)
+                    };
+                    let task_checkbox = if is_first {
+                        markdown::parse_task_line(&cached_full).map(|(_, is_checked, _)| {
+                            let target_line = buf_line;
+                            let hover_key = format!("md-task-hover-split-{target_line}");
+                            let check_key = format!("md-task-check-{target_line}");
+                            let hover_k = self.fade(&hover_key);
+                            let check_k =
+                                self.fade_or(&check_key, if is_checked { 1.0 } else { 0.0 });
+                            let root_toggle = cx.entity().downgrade();
+                            let root_hover = cx.entity().downgrade();
+                            let hover_key_cb = hover_key.clone();
+                            markdown::TaskCheckboxProps {
+                                id: hover_key,
+                                hover_k,
+                                check_k,
+                                on_toggle: Box::new(move |_, cx| {
+                                    let _ = root_toggle.update(cx, |root, cx| {
+                                        root.md_toggle_task_at_line(target_line, cx);
+                                    });
+                                }),
+                                on_hover: Box::new(move |hovered, _, cx| {
+                                    let _ = root_hover.update(cx, |root, cx| {
+                                        root.animate_fade(
+                                            &hover_key_cb,
+                                            if hovered { 1.0 } else { 0.0 },
+                                            cx,
+                                        );
+                                    });
+                                }),
+                            }
+                        })
                     } else {
                         None
                     };
-                elements.push(markdown::render_markdown_wrapped_row(
-                    &row.text,
-                    &full_line,
-                    row.is_first_wrap_row,
-                    row.in_code_block,
-                    q_pos,
-                    PREVIEW_LINE_HEIGHT,
-                    PREVIEW_FONT_SIZE,
-                    self.md_font.family(),
-                    &t,
-                    task_cb,
-                ));
-                idx += 1;
+                    elements.push(markdown::render_markdown_wrapped_row(
+                        row_slice,
+                        rs,
+                        &cached_full,
+                        is_first,
+                        line_in_code,
+                        fence_lang.as_deref(),
+                        is_dark,
+                        q_pos,
+                        PREVIEW_LINE_HEIGHT,
+                        PREVIEW_FONT_SIZE,
+                        self.md_font.family(),
+                        false,
+                        &t,
+                        task_checkbox,
+                    ));
+                }
+                Some(elements)
+            } else {
+                None
             }
-            Some(elements)
         } else {
             None
         };
@@ -3444,9 +3896,12 @@ impl RootView {
                                                 .filter(|e| row.buffer_line < e.len_lines())
                                                 .map(|e| e.line_text(row.buffer_line))
                                                 .unwrap_or_default();
-                                            let t_kind = ed
-                                                .map(|e| table_row_kind(e, row.buffer_line))
-                                                .unwrap_or(markdown::TableRowKind::None);
+                                            let t_kind = if full_line.contains('|') {
+                                                ed.map(|e| table_row_kind(e, row.buffer_line))
+                                                    .unwrap_or(markdown::TableRowKind::None)
+                                            } else {
+                                                markdown::TableRowKind::None
+                                            };
                                             if t_kind != markdown::TableRowKind::None {
                                                 return markdown::render_markdown_table_line(
                                                     &full_line,
@@ -3460,43 +3915,94 @@ impl RootView {
                                             }
                                             let q_pos = ed
                                                 .map(|e| {
-                                                    quote_pos_for_row(
-                                                        e,
-                                                        row.buffer_line,
-                                                        row.is_first_wrap_row,
-                                                        row.is_last_wrap_row,
-                                                    )
+                                                    if row.in_code_block {
+                                                        code_pos_for_row(
+                                                            e,
+                                                            row.buffer_line,
+                                                            row.is_first_wrap_row,
+                                                            row.is_last_wrap_row,
+                                                        )
+                                                    } else {
+                                                        quote_pos_for_row(
+                                                            e,
+                                                            row.buffer_line,
+                                                            row.is_first_wrap_row,
+                                                            row.is_last_wrap_row,
+                                                        )
+                                                    }
                                                 })
                                                 .unwrap_or_default();
-                                            let task_cb: Option<Box<dyn Fn(&mut Window, &mut App)>> =
-                                                if row.is_first_wrap_row
-                                                    && markdown::parse_task_line(&full_line)
-                                                        .is_some()
-                                                {
-                                                    let root_weak = cx.entity().downgrade();
-                                                    let target_line = row.buffer_line;
-                                                    Some(Box::new(move |_, cx| {
-                                                        let _ = root_weak.update(cx, |root, cx| {
-                                                            root.md_toggle_task_at_line(
-                                                                target_line,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }))
-                                                } else {
-                                                    None
-                                                };
+                                            let task_checkbox = if row.is_first_wrap_row {
+                                                markdown::parse_task_line(&full_line).map(
+                                                    |(_, is_checked, _)| {
+                                                        let target_line = row.buffer_line;
+                                                        let hover_key = format!(
+                                                            "md-task-hover-stacked-{target_line}"
+                                                        );
+                                                        let check_key =
+                                                            format!("md-task-check-{target_line}");
+                                                        let hover_k = self.fade(&hover_key);
+                                                        let check_k = self.fade_or(
+                                                            &check_key,
+                                                            if is_checked { 1.0 } else { 0.0 },
+                                                        );
+                                                        let root_toggle = cx.entity().downgrade();
+                                                        let root_hover = cx.entity().downgrade();
+                                                        let hover_key_cb = hover_key.clone();
+                                                        markdown::TaskCheckboxProps {
+                                                            id: hover_key,
+                                                            hover_k,
+                                                            check_k,
+                                                            on_toggle: Box::new(move |_, cx| {
+                                                                let _ = root_toggle.update(
+                                                                    cx,
+                                                                    |root, cx| {
+                                                                        root.md_toggle_task_at_line(
+                                                                            target_line,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                            on_hover: Box::new(
+                                                                move |hovered, _, cx| {
+                                                                    let _ = root_hover.update(
+                                                                        cx,
+                                                                        |root, cx| {
+                                                                            root.animate_fade(
+                                                                                &hover_key_cb,
+                                                                                if hovered {
+                                                                                    1.0
+                                                                                } else {
+                                                                                    0.0
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                },
+                                                            ),
+                                                        }
+                                                    },
+                                                )
+                                            } else {
+                                                None
+                                            };
                                             return markdown::render_markdown_wrapped_row(
                                                 &row.text,
+                                                row.row_byte_start,
                                                 &full_line,
                                                 row.is_first_wrap_row,
                                                 row.in_code_block,
+                                                row.code_lang.as_deref(),
+                                                is_dark,
                                                 q_pos,
                                                 PREVIEW_LINE_HEIGHT,
                                                 PREVIEW_FONT_SIZE,
                                                 self.md_font.family(),
+                                                false,
                                                 &t,
-                                                task_cb,
+                                                task_checkbox,
                                             );
                                         }
 
@@ -3515,7 +4021,7 @@ impl RootView {
                                             .items_center()
                                             .whitespace_nowrap()
                                             .overflow_hidden()
-                                            .font_family(if is_code {
+                                            .font_family(if is_code || row.in_code_block {
                                                 crate::theme::FONT_MONO
                                             } else if is_markdown {
                                                 self.md_font.family()
@@ -3578,6 +4084,9 @@ impl RootView {
                                         .pt(px(PREVIEW_TOP_PAD))
                                         .px(px(MIN_COLUMN_MARGIN))
                                         .cursor_default()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
                                         .children(preview_rows),
                                 )
                                 .child(
@@ -3723,8 +4232,7 @@ impl RootView {
                                     .right(px(0.))
                                     .top(px(cursor_y))
                                     .h(px(2.))
-                                    .bg(rgba(t.accent))
-                                    .opacity(0.10),
+                                    .bg(rgba(t.accent)),
                             ),
                     )
                 })
@@ -3853,7 +4361,11 @@ impl Render for RootView {
                 .get(self.active_tab)
                 .and_then(|tab| tab.path.as_deref()),
         );
-        let measure_bits = geo.measure.to_bits();
+        let measure_bits = if geo.measure == f32::MAX {
+            u32::MAX
+        } else {
+            geo.measure.round() as u32
+        };
         let wrap_key = (self.active_tab, self.editor_version, measure_bits);
         // Populate the printable-ASCII glyph width LUT once per font family
         // so wrapping and unwrapped horizontal scroll bounds run with zero per-line shaping.
@@ -3970,17 +4482,178 @@ impl Render for RootView {
             self.scroll_x_content_w = 0.0;
             self.scroll_x = 0.0;
         }
+        let split_wrap_cache: Option<Rc<EditorWrapCache>> =
+            if active_text_tab_id.is_some()
+                && self.active_is_markdown()
+                && self.markdown_mode == MarkdownViewMode::Split
+            {
+                let (left_occ, right_occ) = self.dock_occupancy();
+                let full_col =
+                    (window.viewport_size().width.as_f32() - left_occ - right_occ).max(0.0);
+                let right_w = (full_col - geo.col_w - 1.0).max(0.0);
+                let right_measure = (right_w - MIN_COLUMN_MARGIN * 2.0).max(80.0);
+                let split_key = (
+                    self.active_tab,
+                    self.editor_version,
+                    right_measure.round() as u32,
+                    self.md_font as u8,
+                );
+                if self.cached_split_wrap_key == split_key {
+                    self.cached_split_wrap.clone()
+                } else {
+                    let color = Hsla::from(rgba(t.text_primary));
+                    let lut = active_lut;
+                    let max_w = active_max_w;
+                    let built = active_text_tab_id.map(|id| {
+                        let ed = self.editors.entry(id).or_insert_with(EditorState::new);
+                        let mut rows = Vec::with_capacity(ed.len_lines());
+                        let mut in_fence = false;
+                        for line_no in 0..ed.len_lines() {
+                            let text = ed.line_text(line_no);
+                            let is_fence = markdown::is_fence_line(&text);
+                            if is_fence {
+                                in_fence = !in_fence;
+                                rows.push((line_no, 0, text.len()));
+                                continue;
+                            }
+                            // Table rows render with natural cell wrapping in `render_markdown_table_line`,
+                            // so reserve enough `PREVIEW_LINE_HEIGHT` slots to match the tallest wrapped
+                            // cell and keep cumulative scroll height accurate.
+                            if !in_fence && text.contains('|') {
+                                let t_kind = table_row_kind(ed, line_no);
+                                if t_kind != markdown::TableRowKind::None {
+                                    let slots = match t_kind {
+                                        markdown::TableRowKind::Separator => 1,
+                                        markdown::TableRowKind::Header
+                                        | markdown::TableRowKind::Body { .. } => {
+                                            let cells = markdown::parse_table_cells(&text)
+                                                .unwrap_or_default();
+                                            let col_count = cells.len().max(1);
+                                            let cell_w =
+                                                (right_measure / col_count as f32 - 18.0).max(36.0);
+                                            let mut max_cell_lines = 1usize;
+                                            for cell in &cells {
+                                                if cell.is_empty() {
+                                                    continue;
+                                                }
+                                                let mut width_of = |s: &str| {
+                                                    s.bytes()
+                                                        .map(|b| {
+                                                            if b < 128 {
+                                                                lut[b as usize]
+                                                            } else {
+                                                                max_w
+                                                            }
+                                                        })
+                                                        .sum::<f32>()
+                                                        * 1.02
+                                                };
+                                                let wrapped = crate::editor::wrap_line(
+                                                    line_no,
+                                                    cell,
+                                                    cell_w,
+                                                    &mut width_of,
+                                                );
+                                                max_cell_lines =
+                                                    max_cell_lines.max(wrapped.len().max(1));
+                                            }
+                                            ((max_cell_lines as f32 * 21.5 + 10.0)
+                                                / PREVIEW_LINE_HEIGHT)
+                                                .ceil()
+                                                .max(1.0) as usize
+                                        }
+                                        markdown::TableRowKind::None => 1,
+                                    };
+                                    rows.push((line_no, 0, text.len()));
+                                    for _ in 1..slots {
+                                        rows.push((line_no, text.len(), text.len()));
+                                    }
+                                    continue;
+                                }
+                            }
+                            let trimmed = text.trim_start();
+                            let line_measure = if in_fence {
+                                (right_measure - 20.0).max(60.0)
+                            } else if trimmed.starts_with("### ") {
+                                (right_measure * (PREVIEW_FONT_SIZE / 16.0)).max(60.0)
+                            } else if trimmed.starts_with("## ") {
+                                (right_measure * (PREVIEW_FONT_SIZE / 18.0)).max(60.0)
+                            } else if trimmed.starts_with("# ") {
+                                (right_measure * (PREVIEW_FONT_SIZE / 20.0)).max(60.0)
+                            } else if trimmed.starts_with("> ")
+                                || trimmed.starts_with("- ")
+                                || trimmed.starts_with("* ")
+                            {
+                                (right_measure - 24.0).max(60.0)
+                            } else {
+                                right_measure
+                            };
+                            if text.is_empty()
+                                || (text.is_ascii()
+                                    && (text.len() as f32) * max_w <= line_measure)
+                            {
+                                rows.push((line_no, 0, text.len()));
+                                continue;
+                            }
+                            if text.is_ascii() {
+                                let mut width_of = |s: &str| {
+                                    s.bytes().map(|b| lut[b as usize]).sum::<f32>() * 1.01
+                                };
+                                for row in crate::editor::wrap_line(
+                                    line_no,
+                                    &text,
+                                    line_measure,
+                                    &mut width_of,
+                                ) {
+                                    rows.push((row.buffer_line, row.start_byte, row.end_byte));
+                                }
+                            } else {
+                                let mut width_of = |s: &str| {
+                                    measure_text(
+                                        window,
+                                        s,
+                                        color,
+                                        PREVIEW_FONT_SIZE,
+                                        FontWeight::NORMAL,
+                                        active_font_family,
+                                    )
+                                };
+                                for row in crate::editor::wrap_line(
+                                    line_no,
+                                    &text,
+                                    line_measure,
+                                    &mut width_of,
+                                ) {
+                                    rows.push((row.buffer_line, row.start_byte, row.end_byte));
+                                }
+                            }
+                        }
+                        Rc::new(EditorWrapCache { rows })
+                    });
+                    self.cached_split_wrap = built.clone();
+                    self.cached_split_wrap_key = split_key;
+                    built
+                }
+            } else {
+                None
+            };
+
         let active_ed = active_text_tab_id.and_then(|id| {
             self.editors.entry(id).or_insert_with(EditorState::new);
             self.editors.get(&id)
         });
         let can_undo = active_ed.is_some_and(|ed| ed.can_undo());
         let can_redo = active_ed.is_some_and(|ed| ed.can_redo());
-        self.scroll_content_rows = match (&wrap_cache, active_ed) {
+        let left_rows = match (&wrap_cache, active_ed) {
             (Some(wrap), _) => wrap.rows.len(),
             (None, Some(ed)) => ed.len_lines(),
             (None, None) => 0,
         };
+        let right_rows = split_wrap_cache
+            .as_ref()
+            .map(|w| w.rows.len())
+            .unwrap_or(0);
+        self.scroll_content_rows = left_rows.max(right_rows);
         let sidebar_width = self.left_width * self.left_sidebar_progress;
         let sidebar_dock = self.visible_left.map(|kind| DockView {
             root: root.clone(),
@@ -4015,6 +4688,7 @@ impl Render for RootView {
             // the left button is actually released.
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
                 this.drag_to(ev.position.x.as_f32(), cx);
+                this.update_tab_reorder(ev.position.x.as_f32(), cx);
                 this.drag_md_split_to(
                     ev.position.x.as_f32(),
                     window.viewport_size().width.as_f32(),
@@ -4028,6 +4702,10 @@ impl Render for RootView {
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
                 this.image_crop_drag = None;
+                if let Some(sel) = &mut this.pdf_selection {
+                    sel.dragging = false;
+                }
+                this.end_tab_reorder(cx);
                 this.end_drag(cx);
             }))
             .on_mouse_up(MouseButton::Right, cx.listener(|this, _, _, cx| {
@@ -4064,6 +4742,7 @@ impl Render for RootView {
                             .child(self.render_preview(
                                 root.clone(),
                                 wrap_cache,
+                                split_wrap_cache,
                                 self.focus.clone(),
                                 &geo,
                                 window,
@@ -4080,7 +4759,17 @@ impl Render for RootView {
                         .bottom(px(0.))
                         .left(px(0.))
                         .w(px(sidebar_width))
+                        .occlude()
                         .bg(rgba(t.bg_canvas))
+                        .on_scroll_wheel(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                            this.drag_to(ev.position.x.as_f32(), cx);
+                        }))
+                        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            this.end_drag(cx);
+                        }))
                         .child(dock),
                 )
             })
@@ -4268,7 +4957,7 @@ impl Render for RootView {
                                                     .child(
                                                         div()
                                                             .text_base()
-                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .font_weight(FontWeight::MEDIUM)
                                                             .text_color(rgba(t.text_primary))
                                                             .child(section_title),
                                                     )

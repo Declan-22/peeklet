@@ -3,16 +3,128 @@
 //! The resize handle is an invisible overlay straddling the dock's inner
 //! edge, so the tab bar meets the dock with no gap.
 
-use gpui::{AnyElement, App, CursorStyle, ImageSource, MouseButton, MouseDownEvent, ObjectFit,
-    WeakEntity, div, img, prelude::*, px, rgba};
+use gpui::{
+    AnyElement, App, Bounds, CursorStyle, ImageSource, MouseButton, MouseDownEvent, ObjectFit,
+    PathBuilder, WeakEntity, canvas, div, img, point, prelude::*, px, rgba, svg,
+};
 
-use super::panels::{DockSide, PanelKind};
 use super::actions::OpenFolder;
+use super::panels::{DockSide, PanelKind};
 use super::root::{ProjectEntry, RootView};
-use crate::theme::WEIGHT_MEDIUM;
+use super::syntax::is_code_path;
+use crate::theme::{ThemeMode, WEIGHT_MEDIUM};
 
 pub const DOCK_DEFAULT_WIDTH: f32 = 240.0;
 pub const DOCK_HANDLE_WIDTH: f32 = 10.0;
+
+const TREE_ROW_H: f32 = 26.0;
+const TREE_BASE_X: f32 = 10.0;
+const TREE_STEP_X: f32 = 16.0;
+
+const ICON_CHEVRON_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M9 18s6-4.419 6-6s-6-6-6-6" />
+</svg>"#;
+
+// Exact 90° clockwise rotation of ICON_CHEVRON_RIGHT around (12, 12).
+const ICON_CHEVRON_DOWN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 9s4.419 6 6 6s6-6 6-6" />
+</svg>"#;
+
+const ICON_FOLDER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M13.666 6.494H16c2.828 0 4.243 0 5.121.88c.879.878.879 2.292.879 5.12V14.5c0 2.828 0 4.243-.879 5.121c-.878.879-2.293.879-5.121.879H8c-2.828 0-4.243 0-5.121-.879C2 18.743 2 17.328 2 14.5V8.992c0-2.338 0-3.507.616-4.313a3 3 0 0 1 .563-.563C3.985 3.5 5.154 3.5 7.492 3.5c.674 0 1.012 0 1.322.104q.125.043.245.101c.293.145.533.382 1.012.857l.777.772c.577.573.866.859 1.232 1.01c.366.15.772.15 1.586.15" />
+</svg>"#;
+
+const ICON_FILE_CODE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
+		<path d="M20 15.006V10.66c0-.818 0-1.227-.152-1.595s-.441-.657-1.02-1.235l-4.736-4.739c-.499-.499-.748-.748-1.058-.896a2 2 0 0 0-.197-.082C12.514 2 12.161 2 11.456 2c-3.245 0-4.868 0-5.967.886a4 4 0 0 0-.603.604C4 4.59 4 6.213 4 9.46v4.545c0 3.773 0 5.66 1.172 6.832C6.115 21.78 7.52 21.964 10 22m3-19.5V3c0 2.83 0 4.245.879 5.124c.878.879 2.293.879 5.121.879h.5" />
+		<path d="m14.327 22l-1.211-1.086c-.744-.667-1.116-1-1.116-1.414s.372-.747 1.116-1.414L14.326 17m3.347 5l1.212-1.086c.743-.667 1.115-1 1.115-1.414s-.372-.747-1.116-1.414L17.675 17" />
+	</g>
+</svg>"#;
+
+const ICON_FILE_TEXT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M8 18h8m-8-4h8m-8-4h2m3-7.5V3c0 2.828 0 4.243.879 5.121C14.757 9 16.172 9 19 9h.5m.5 1.657V14c0 3.771 0 5.657-1.172 6.828S15.771 22 12 22s-5.657 0-6.828-1.172S4 17.771 4 14V9.456c0-3.245 0-4.868.886-5.967a4 4 0 0 1 .603-.603C6.59 2 8.211 2 11.456 2c.705 0 1.058 0 1.381.114q.1.036.197.082c.31.148.559.397 1.058.896l4.736 4.736c.579.578.867.868 1.02 1.235c.152.368.152.776.152 1.594" />
+</svg>"#;
+
+const ICON_FILE_IMAGE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
+		<circle cx="9.5" cy="12.5" r="1.5" />
+		<path d="m7.5 21.5l6.793-6.793a2.414 2.414 0 0 1 3.414 0l2.107 2.107" />
+		<path d="M13 2.5V3c0 2.828 0 4.243.879 5.121C14.757 9 16.172 9 19 9h.5m.5 1.657V14c0 3.771 0 5.657-1.172 6.828S15.771 22 12 22s-5.657 0-6.828-1.172S4 17.771 4 14V9.456c0-3.245 0-4.868.886-5.967a4 4 0 0 1 .603-.603C6.59 2 8.211 2 11.456 2c.705 0 1.058 0 1.381.114q.1.036.197.082c.31.148.559.397 1.058.896l4.736 4.736c.579.578.867.868 1.02 1.235c.152.368.152.776.152 1.594" />
+	</g>
+</svg>"#;
+
+const ICON_FILE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M20 13v-2.343c0-.818 0-1.226-.152-1.594c-.152-.367-.441-.657-1.02-1.235l-4.736-4.736c-.499-.499-.748-.748-1.058-.896a2 2 0 0 0-.197-.082C12.514 2 12.161 2 11.456 2c-3.245 0-4.868 0-5.967.886a4 4 0 0 0-.603.603C4 4.59 4 6.211 4 9.456V13m9-10.5V3c0 2.828 0 4.243.879 5.121C14.757 9 16.172 9 19 9h.5M7 16H5a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1h1a1 1 0 0 1 1 1v1a1 1 0 0 1-1 1H4m10-6l-1.92 5.763a.347.347 0 0 1-.66 0L9.5 16M20 17a1 1 0 0 0-1-1h-1.5a1 1 0 0 0-1 1v4a1 1 0 0 0 1 1H19a1 1 0 0 0 1-1v-1.5h-1" />
+</svg>"#;
+
+const ICON_FILE_VIDEO: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="1.5">
+		<path stroke-linecap="round" d="M19 14.005v-3.344c0-.818 0-1.227-.152-1.595s-.441-.657-1.02-1.235l-4.736-4.739c-.499-.499-.748-.748-1.058-.896a2 2 0 0 0-.197-.082C11.514 2 11.161 2 10.456 2c-3.245 0-4.868 0-5.967.886a4 4 0 0 0-.603.604C3 4.59 3 6.213 3 9.46v4.545c0 3.773 0 5.66 1.172 6.832C5.115 21.78 6.52 21.964 9 22m3-19.5V3c0 2.83 0 4.245.879 5.124c.878.879 2.293.879 5.121.879h.5" />
+		<path d="m18 19.5l1.445.963c.685.457 1.027.685 1.29.544c.265-.142.265-.553.265-1.376V18.37c0-.823 0-1.234-.264-1.376c-.264-.14-.606.087-1.29.544L18 18.5m0 1v-1m0 1c0 .935 0 1.402-.201 1.75a1.5 1.5 0 0 1-.549.549c-.348.201-.815.201-1.75.201H15c-1.414 0-2.121 0-2.56-.44C12 21.122 12 20.415 12 19s0-2.121.44-2.56C12.878 16 13.585 16 15 16h.5c.935 0 1.402 0 1.75.201a1.5 1.5 0 0 1 .549.549c.201.348.201.815.201 1.75" />
+	</g>
+</svg>"#;
+
+const ICON_FILE_PDF: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M20 13v-2.343c0-.818 0-1.226-.152-1.594c-.152-.367-.441-.657-1.02-1.235l-4.736-4.736c-.499-.499-.748-.748-1.058-.896a2 2 0 0 0-.197-.082C12.514 2 12.161 2 11.456 2c-3.245 0-4.868 0-5.967.886a4 4 0 0 0-.603.603C4 4.59 4 6.211 4 9.456V13m9-10.5V3c0 2.828 0 4.243.879 5.121C14.757 9 16.172 9 19 9h.5m.25 7h-2.5a1 1 0 0 0-1 1v2m0 0v3m0-3h3m-15 3v-2.5m0 0V16H6a1.75 1.75 0 1 1 0 3.5zm6-3.5h1.5a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2h-1.5z" />
+</svg>"#;
+
+const ICON_FILE_AUDIO: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
+		<path d="M20 11s0-1.57-.152-1.937s-.441-.657-1.02-1.235l-4.736-4.736c-.499-.499-.748-.748-1.058-.896a2 2 0 0 0-.197-.082C12.514 2 12.161 2 11.456 2c-3.245 0-4.868 0-5.967.886a4 4 0 0 0-.603.603C4 4.59 4 6.211 4 9.456V14c0 3.771 0 5.657 1.172 6.828S8.229 22 12 22m1-19.5V3c0 2.828 0 4.243.879 5.121C14.757 9 16.172 9 19 9h.5" />
+		<path d="M20 19.407v-2.814c0-1.572 0-2.359-.54-2.554c-.54-.196-1.175.36-2.446 1.472L16.5 16h-1.496c-.943 0-1.414 0-1.707.293s-.293.764-.293 1.707s0 1.414.293 1.707s.764.293 1.707.293H16.5l.514.489c1.27 1.112 1.906 1.668 2.446 1.472s.54-.982.54-2.554" />
+	</g>
+</svg>"#;
+
+/// Paper syntax palette (blue, purple, green, gold) matching `syntax.rs`
+/// for color-coded folder hierarchy guide lines.
+fn hierarchy_level_color(level: usize, is_dark: bool) -> u32 {
+    const LIGHT_LEVELS: [u32; 4] = [
+        0x5477b8ff, // blue
+        0x845cadff, // purple
+        0x718d67ff, // green
+        0xb98922ff, // gold
+    ];
+    const DARK_LEVELS: [u32; 4] = [
+        0x7897caff, // blue
+        0xa487bdff, // purple
+        0x819b76ff, // green
+        0xc5a35aff, // gold
+    ];
+    if is_dark {
+        DARK_LEVELS[level % DARK_LEVELS.len()]
+    } else {
+        LIGHT_LEVELS[level % LIGHT_LEVELS.len()]
+    }
+}
+
+fn file_icon_for_path(path: &std::path::Path) -> &'static [u8] {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "svg" => ICON_FILE_SVG,
+        "pdf" => ICON_FILE_PDF,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tiff" | "tif" | "avif" => {
+            ICON_FILE_IMAGE
+        }
+        "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" | "wmv" => ICON_FILE_VIDEO,
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "wma" => ICON_FILE_AUDIO,
+        _ if is_code_path(&path.to_string_lossy()) => ICON_FILE_CODE,
+        _ => ICON_FILE_TEXT,
+    }
+}
 
 #[derive(IntoElement)]
 pub struct DockView {
@@ -41,37 +153,78 @@ impl DockView {
     }
 
     fn render_pdf_pages(&self, cx: &mut App) -> AnyElement {
-        let Some(entity) = self.root.upgrade() else { return div().into_any_element(); };
+        let Some(entity) = self.root.upgrade() else {
+            return div().into_any_element();
+        };
         let t = *crate::theme::active(cx);
-        let pages = entity.read(cx).pdf_page_assets();
+        let (pages, active_page) = entity.read(cx).pdf_page_assets();
+        let root_weak = self.root.clone();
         div()
             .flex()
             .flex_col()
             .items_center()
             .gap(px(8.))
             .px(px(8.))
-            .pt(px(8.))
-            .overflow_hidden()
-            .children(pages.into_iter().enumerate().map(|(page, (image, width, height))| {
-                let thumb_width = 192.0;
-                let thumb_height = (thumb_width * height as f32 / width.max(1) as f32).min(108.0);
+            .pt(px(4.))
+            .pb(px(12.))
+            .children(pages.into_iter().enumerate().map(move |(page, (image, width, height))| {
+                let is_active = page == active_page;
+                let max_w = 168.0_f32;
+                let max_h = 212.0_f32;
+                let aspect = width.max(1.0) / height.max(1.0);
+                let (thumb_w, thumb_h) = if max_w / aspect <= max_h {
+                    (max_w, max_w / aspect)
+                } else {
+                    (max_h * aspect, max_h)
+                };
+                let root_click = root_weak.clone();
                 div()
                     .id(format!("pdf-page-thumb-{page}"))
-                    .w_full()
-                    .h(px(108.))
+                    .flex_shrink_0()
+                    .px(px(6.))
+                    .pt(px(6.))
+                    .pb(px(4.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(is_active, |d| d.bg(rgba(t.bg_active)))
+                    .when(!is_active, |d| d.hover(|s| s.bg(rgba(t.bg_hover))))
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .justify_center()
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(rgba(t.border_subtle))
-                    .bg(rgba(t.bg_sunken))
+                    .gap(px(2.))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        let _ = root_click.update(cx, |root, cx| {
+                            root.jump_to_pdf_page(page, window, cx);
+                        });
+                        cx.stop_propagation();
+                    })
                     .child(
                         div()
-                            .w(px(thumb_width.min(208.)))
-                            .h(px(thumb_height))
+                            .w(px(thumb_w))
+                            .h(px(thumb_h))
+                            .rounded(px(6.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgba(t.border_color))
                             .bg(rgba(0xffffffff))
-                            .child(img(ImageSource::from(image)).size_full().object_fit(ObjectFit::Fill)),
+                            .when_some(image, |d, img_handle| {
+                                d.child(
+                                    img(ImageSource::Render(img_handle))
+                                        .size_full()
+                                        .rounded(px(5.))
+                                        .object_fit(ObjectFit::Fill),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(if is_active {
+                                t.text_primary
+                            } else {
+                                t.text_muted
+                            }))
+                            .child(format!("{}", page + 1)),
                     )
                     .into_any_element()
             }))
@@ -109,33 +262,41 @@ impl DockView {
         let Some(entity) = self.root.upgrade() else {
             return div().into_any_element();
         };
-        let (root_name, entries) = {
+        let (root_name, entries, active_path) = {
             let view = entity.read(cx);
-            (view.project_root_name(), view.project_entries())
+            (
+                view.project_root_name(),
+                view.project_entries(),
+                view.active_tab_path().map(str::to_string),
+            )
         };
         let weak = self.root.clone();
         let t = *crate::theme::active(cx);
+        let is_dark = crate::theme::mode(cx) == ThemeMode::Dark;
         div()
             .flex()
             .flex_col()
-            .gap(px(2.))
             .overflow_hidden()
-            .when_some(root_name, |panel, name| panel.child(
-                div()
-                    .px(px(8.))
-                    .pb(px(4.))
-                    .text_sm()
-                    .font_weight(WEIGHT_MEDIUM)
-                    .text_color(rgba(t.text_primary))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(name),
-            ))
+            .when_some(root_name, |panel, name| {
+                panel.child(
+                    div()
+                        .px(px(12.))
+                        .pb(px(6.))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgba(t.text_muted))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(name),
+                )
+            })
             .when(entries.is_empty(), |panel| {
                 panel.child(
                     div()
                         .id("project-open-folder")
                         .mx(px(8.))
+                        .px(px(8.))
                         .py(px(5.))
                         .rounded(px(6.))
                         .cursor_pointer()
@@ -153,7 +314,13 @@ impl DockView {
                         .child("Open Folder…"),
                 )
             })
-            .children(entries.into_iter().map(move |entry| project_row(weak.clone(), entry, t)))
+            .children(entries.iter().map(move |entry| {
+                let is_active = !entry.is_dir
+                    && active_path
+                        .as_deref()
+                        .is_some_and(|p| p == entry.path.to_string_lossy().as_ref());
+                project_row(weak.clone(), entry, is_active, is_dark, t)
+            }))
             .into_any_element()
     }
 }
@@ -186,27 +353,155 @@ fn info_row(label: &'static str, value: String, t: crate::theme::Theme) -> AnyEl
         .into_any_element()
 }
 
-fn project_row(root: WeakEntity<RootView>, entry: ProjectEntry, t: crate::theme::Theme) -> AnyElement {
+fn project_row(
+    root: WeakEntity<RootView>,
+    entry: &ProjectEntry,
+    is_active: bool,
+    is_dark: bool,
+    t: crate::theme::Theme,
+) -> AnyElement {
     let path = entry.path.clone();
     let is_dir = entry.is_dir;
-    let marker = if is_dir { "▸" } else { "·" };
+    let is_expanded = entry.is_expanded;
+    let has_visible_children = entry.has_visible_children;
+    let depth = entry.depth;
+    let is_last = entry.is_last;
+    let ancestors = entry.ancestor_has_next.clone();
+    let icon_data = if is_dir {
+        ICON_FOLDER
+    } else {
+        file_icon_for_path(&path)
+    };
+    let icon_color = if is_active {
+        t.text_secondary
+    } else {
+        t.text_muted
+    };
+    let label_color = if is_active {
+        t.text_primary
+    } else {
+        t.text_secondary
+    };
+
+    // Paint color-coded hierarchy lines, rounded elbows, and true circular endpoints.
+    let guides = canvas(
+        |_, _, _| {},
+        move |bounds: Bounds<gpui::Pixels>, _, window, _| {
+            let ox = bounds.origin.x.as_f32();
+            let top = bounds.origin.y.as_f32();
+            let bottom = top + bounds.size.height.as_f32();
+            let mid_y = (top + bounds.size.height.as_f32() * 0.5).round();
+            let col_x = |col: usize| (ox + TREE_BASE_X + col as f32 * TREE_STEP_X + 6.0).round();
+            let paint_dot = |window: &mut gpui::Window, cx: f32, cy: f32, r: f32, color: u32| {
+                const SEGMENTS: usize = 16;
+                let mut circle = PathBuilder::fill();
+                for i in 0..SEGMENTS {
+                    let angle = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+                    let pt = point(px(cx + r * angle.cos()), px(cy + r * angle.sin()));
+                    if i == 0 {
+                        circle.move_to(pt);
+                    } else {
+                        circle.line_to(pt);
+                    }
+                }
+                circle.close();
+                if let Ok(built) = circle.build() {
+                    window.paint_path(built, rgba(color));
+                }
+            };
+
+            // 1. Continuous vertical rails for active ancestor levels.
+            for (col, &has_next) in ancestors.iter().enumerate() {
+                if !has_next {
+                    continue;
+                }
+                let x = col_x(col);
+                let color = hierarchy_level_color(col, is_dark);
+                let mut p = PathBuilder::stroke(px(1.25));
+                p.move_to(point(px(x), px(top)));
+                p.line_to(point(px(x), px(bottom)));
+                if let Ok(built) = p.build() {
+                    window.paint_path(built, rgba(color));
+                }
+            }
+
+            // 2. Parent level connector (vertical trunk + smooth rounded elbow + circular endpoint).
+            if depth >= 1 {
+                let parent_col = depth - 1;
+                let x = col_x(parent_col);
+                let color = hierarchy_level_color(parent_col, is_dark);
+                let r = 5.0_f32;
+                let arm_end = if is_dir {
+                    (ox + TREE_BASE_X + depth as f32 * TREE_STEP_X - 3.5).round()
+                } else {
+                    (ox + TREE_BASE_X + depth as f32 * TREE_STEP_X + 1.5).round()
+                };
+
+                // Vertical continuation below the elbow if more siblings follow.
+                if !is_last {
+                    let mut cont = PathBuilder::stroke(px(1.25));
+                    cont.move_to(point(px(x), px(mid_y - r)));
+                    cont.line_to(point(px(x), px(bottom)));
+                    if let Ok(built) = cont.build() {
+                        window.paint_path(built, rgba(color));
+                    }
+                }
+
+                // Vertical entry from top -> rounded quarter-circle -> horizontal arm.
+                let mut elbow = PathBuilder::stroke(px(1.25));
+                elbow.move_to(point(px(x), px(top)));
+                elbow.line_to(point(px(x), px(mid_y - r)));
+                elbow.curve_to(point(px(x + r), px(mid_y)), point(px(x), px(mid_y)));
+                if arm_end > x + r {
+                    elbow.line_to(point(px(arm_end), px(mid_y)));
+                }
+                if let Ok(built) = elbow.build() {
+                    window.paint_path(built, rgba(color));
+                }
+
+                // Circular endpoint centered on the horizontal arm for both folders and files.
+                paint_dot(window, arm_end.max(x + r), mid_y, 2.15, color);
+            }
+
+            // 3. Expanded folder stem: circular dot under the chevron leading straight
+            //    into the first child's vertical line.
+            if is_dir && is_expanded && has_visible_children {
+                let x = col_x(depth);
+                let color = hierarchy_level_color(depth, is_dark);
+                let dot_y = (bottom - 3.5).max(mid_y + 5.0).round();
+                paint_dot(window, x, dot_y, 2.0, color);
+                let mut stem = PathBuilder::stroke(px(1.25));
+                stem.move_to(point(px(x), px(dot_y)));
+                stem.line_to(point(px(x), px(bottom)));
+                if let Ok(built) = stem.build() {
+                    window.paint_path(built, rgba(color));
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0();
+
+    let indent = TREE_BASE_X + depth as f32 * TREE_STEP_X;
     div()
         .id(format!("project-entry-{}", entry.path.display()))
-        .h(px(24.))
-        .pl(px(8. + entry.depth as f32 * 14.))
-        .pr(px(6.))
+        .relative()
+        .w_full()
+        .h(px(TREE_ROW_H))
+        .pl(px(indent))
+        .pr(px(8.))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(5.))
-        .rounded(px(6.))
         .cursor_pointer()
         .text_sm()
         .font_weight(WEIGHT_MEDIUM)
-        .text_color(rgba(t.text_secondary))
+        .text_color(rgba(label_color))
         .whitespace_nowrap()
         .overflow_hidden()
-        .hover(|s| s.bg(rgba(t.bg_hover)))
+        .when(is_active, |row| row.bg(rgba(t.bg_active)))
+        .when(!is_active, |row| row.hover(|s| s.bg(rgba(t.bg_hover))))
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             let _ = root.update(cx, |root, cx| {
                 if is_dir {
@@ -217,8 +512,46 @@ fn project_row(root: WeakEntity<RootView>, entry: ProjectEntry, t: crate::theme:
             });
             cx.stop_propagation();
         })
-        .child(div().w(px(10.)).text_color(rgba(t.text_faint)).child(marker))
-        .child(entry.name)
+        .child(guides)
+        .when(is_dir, |row| {
+            row.child(
+                div()
+                    .w(px(12.))
+                    .h(px(12.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        svg()
+                            .data(if is_expanded {
+                                ICON_CHEVRON_DOWN
+                            } else {
+                                ICON_CHEVRON_RIGHT
+                            })
+                            .w(px(11.))
+                            .h(px(11.))
+                            .text_color(rgba(t.text_muted)),
+                    ),
+            )
+        })
+        .when(!is_dir, |row| row.child(div().w(px(7.)).flex_shrink_0()))
+        .child(
+            svg()
+                .data(icon_data)
+                .w(px(15.))
+                .h(px(15.))
+                .flex_shrink_0()
+                .text_color(rgba(icon_color)),
+        )
+        .child(
+            div()
+                .min_w(px(0.))
+                .flex_1()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(entry.name.clone()),
+        )
         .into_any_element()
 }
 
@@ -233,17 +566,31 @@ impl gpui::RenderOnce for DockView {
         // dock, 3px over the manuscript. No hover effect — the cursor
         // change is the only affordance, and the tab bar meets the dock
         // edge with zero gap.
+        let root_move = self.root.clone();
+        let root_up = self.root.clone();
         let handle = div()
             .id(self.divider_id())
             .absolute()
             .top(px(0.))
             .h_full()
             .w(px(DOCK_HANDLE_WIDTH))
+            .occlude()
             .cursor(CursorStyle::ResizeLeftRight)
             .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
                 let max = window.viewport_size().width.as_f32();
                 let _ = root.update(cx, |root, cx| {
                     root.begin_dock_drag(side, ev.position.x.as_f32(), max, cx);
+                });
+                cx.stop_propagation();
+            })
+            .on_mouse_move(move |ev: &gpui::MouseMoveEvent, _, cx| {
+                let _ = root_move.update(cx, |root, cx| {
+                    root.drag_to(ev.position.x.as_f32(), cx);
+                });
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                let _ = root_up.update(cx, |root, cx| {
+                    root.end_drag(cx);
                 });
             });
         let handle = match side {
@@ -272,11 +619,12 @@ impl gpui::RenderOnce for DockView {
             .when_some(self.header, |panel, header| panel.child(header))
             .child(
                 div()
+                    .id("dock-body-scroll")
                     .flex_1()
                     .min_h(px(0.))
                     .pt(px(8.))
                     .pb(px(8.))
-                    .overflow_hidden()
+                    .overflow_y_scroll()
                     .child(body),
             );
 
