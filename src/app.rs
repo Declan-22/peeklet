@@ -22,8 +22,10 @@ pub fn run() {
         return;
     }
 
+    let fresh_window = raw_args.iter().any(|a| a == "--new-window");
+
     // `peeklet <path> [<path2> ...]` opens one or more files straight away
-    // (used by Windows Explorer "Open with" and CLI invocations).
+    // (used by Windows Explorer "Open with", CLI invocations, and "Open Tab in New Window").
     let initial_files: Vec<std::path::PathBuf> = raw_args
         .into_iter()
         .filter(|a| !a.to_string_lossy().starts_with('-'))
@@ -39,7 +41,7 @@ pub fn run() {
         })
         .collect();
 
-    application().run(|cx: &mut App| {
+    application().run(move |cx: &mut App| {
         load_fonts(cx);
         let store = Store::open_default();
         // Auto-register Peeklet in Windows "Open with" & Default Apps on
@@ -73,7 +75,7 @@ pub fn run() {
                 ..Default::default()
             },
             move |window, cx| {
-                let view = cx.new(move |cx| RootView::new(cx, store));
+                let view = cx.new(move |cx| RootView::new(cx, store, fresh_window));
                 // The preview takes keyboard focus immediately; clicking it
                 // re-focuses later.
                 let focus = view.read(cx).focus.clone();
@@ -95,11 +97,6 @@ pub fn run() {
 fn load_fonts(cx: &mut App) {
     let fonts: Vec<Cow<'static, [u8]>> = vec![
         Cow::Borrowed(include_bytes!("../assets/fonts/GoogleSansFlex-VariableFont.ttf")),
-        Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Regular.ttf")),
-        Cow::Borrowed(include_bytes!("../assets/fonts/LibreBaskerville-VariableFont.ttf")),
-        Cow::Borrowed(include_bytes!(
-            "../assets/fonts/LibreBaskerville-Italic-VariableFont.ttf"
-        )),
     ];
     cx.text_system()
         .add_fonts(fonts)

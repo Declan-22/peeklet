@@ -9,11 +9,12 @@
 
 use std::path::PathBuf;
 
-/// One persisted tab: a title plus the file backing it, if any.
+/// One persisted tab: a title, optional file path, and pinned flag.
 #[derive(Clone)]
 pub struct TabRecord {
     pub title: String,
     pub path: Option<String>,
+    pub pinned: bool,
 }
 
 pub struct Store {
@@ -32,7 +33,8 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS tabs (
                  position INTEGER PRIMARY KEY,
                  title    TEXT NOT NULL,
-                 path     TEXT
+                 path     TEXT,
+                 pinned   INTEGER NOT NULL DEFAULT 0
              );
              CREATE TABLE IF NOT EXISTS settings (
                  key   TEXT PRIMARY KEY,
@@ -40,6 +42,11 @@ impl Store {
              );",
         )
         .expect("init peeklet db");
+        // Idempotent migration for existing databases created before `pinned`.
+        let _ = conn.execute(
+            "ALTER TABLE tabs ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Self { conn }
     }
 
@@ -47,14 +54,16 @@ impl Store {
     pub fn tabs(&self) -> Vec<TabRecord> {
         let Ok(mut stmt) = self
             .conn
-            .prepare("SELECT title, path FROM tabs ORDER BY position")
+            .prepare("SELECT title, path, pinned FROM tabs ORDER BY position")
         else {
             return Vec::new();
         };
         let rows = stmt.query_map([], |row| {
+            let pinned_int: i64 = row.get(2).unwrap_or(0);
             Ok(TabRecord {
                 title: row.get(0)?,
                 path: row.get(1)?,
+                pinned: pinned_int != 0,
             })
         });
         match rows {
@@ -67,12 +76,17 @@ impl Store {
     pub fn set_tabs(&self, tabs: &[TabRecord]) {
         let _ = self.conn.execute("DELETE FROM tabs", []);
         let Ok(mut stmt) = self.conn.prepare(
-            "INSERT INTO tabs (position, title, path) VALUES (?1, ?2, ?3)",
+            "INSERT INTO tabs (position, title, path, pinned) VALUES (?1, ?2, ?3, ?4)",
         ) else {
             return;
         };
         for (position, tab) in tabs.iter().enumerate() {
-            let _ = stmt.execute(rusqlite::params![position as i64, tab.title, tab.path]);
+            let _ = stmt.execute(rusqlite::params![
+                position as i64,
+                tab.title,
+                tab.path,
+                if tab.pinned { 1i64 } else { 0i64 },
+            ]);
         }
     }
 

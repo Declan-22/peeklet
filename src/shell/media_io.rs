@@ -43,6 +43,228 @@ pub(super) struct PdfTextSpan {
     pub text: String,
 }
 
+use crate::theme::ThemeMode;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PdfColorPalette {
+    pub bg: [u8; 3],
+    pub text: [u8; 3],
+}
+
+impl PdfColorPalette {
+    pub fn bg_rgba(self) -> u32 {
+        ((self.bg[0] as u32) << 24)
+            | ((self.bg[1] as u32) << 16)
+            | ((self.bg[2] as u32) << 8)
+            | 0xff
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PdfColorPreset {
+    Default,
+    Theme,
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+    Pink,
+}
+
+impl PdfColorPreset {
+    pub const ALL: [Self; 9] = [
+        Self::Default,
+        Self::Theme,
+        Self::Red,
+        Self::Orange,
+        Self::Yellow,
+        Self::Green,
+        Self::Blue,
+        Self::Purple,
+        Self::Pink,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Theme => "theme",
+            Self::Red => "red",
+            Self::Orange => "orange",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Blue => "blue",
+            Self::Purple => "purple",
+            Self::Pink => "pink",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "theme" => Self::Theme,
+            "red" => Self::Red,
+            "orange" => Self::Orange,
+            "yellow" => Self::Yellow,
+            "green" => Self::Green,
+            "blue" => Self::Blue,
+            "purple" => Self::Purple,
+            "pink" => Self::Pink,
+            _ => Self::Default,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Theme => "Theme",
+            Self::Red => "Red",
+            Self::Orange => "Orange",
+            Self::Yellow => "Yellow",
+            Self::Green => "Green",
+            Self::Blue => "Blue",
+            Self::Purple => "Purple",
+            Self::Pink => "Pink",
+        }
+    }
+
+    /// 0xRRGGBB swatch preview color for the color picker chip.
+    pub fn chip_rgb(self) -> u32 {
+        match self {
+            Self::Default => 0xffffff,
+            Self::Theme => 0xf9f8f6,
+            Self::Red => 0xe05252,
+            Self::Orange => 0xe68a3e,
+            Self::Yellow => 0xd9b44a,
+            Self::Green => 0x5ca368,
+            Self::Blue => 0x5289d6,
+            Self::Purple => 0x946ad6,
+            Self::Pink => 0xd96b9e,
+        }
+    }
+
+    /// Resolve the `(bg, text)` recolor palette for the current light/dark mode.
+    /// Returns `None` for `Default` (render original unmodified PDF pixels).
+    pub fn palette(self, mode: ThemeMode) -> Option<PdfColorPalette> {
+        let dark = mode == ThemeMode::Dark;
+        match (self, dark) {
+            (Self::Default, _) => None,
+            (Self::Theme, false) => Some(PdfColorPalette {
+                bg: [0xf9, 0xf8, 0xf6],
+                text: [0x20, 0x1f, 0x1c],
+            }),
+            (Self::Theme, true) => Some(PdfColorPalette {
+                bg: [0x1c, 0x1c, 0x19],
+                text: [0xe2, 0xe1, 0xdd],
+            }),
+            (Self::Red, false) => Some(PdfColorPalette {
+                bg: [0xfd, 0xf2, 0xf2],
+                text: [0x4a, 0x15, 0x18],
+            }),
+            (Self::Red, true) => Some(PdfColorPalette {
+                bg: [0x26, 0x18, 0x19],
+                text: [0xf6, 0xd8, 0xd8],
+            }),
+            (Self::Orange, false) => Some(PdfColorPalette {
+                bg: [0xfd, 0xf4, 0xec],
+                text: [0x47, 0x24, 0x0e],
+            }),
+            (Self::Orange, true) => Some(PdfColorPalette {
+                bg: [0x26, 0x1c, 0x15],
+                text: [0xf6, 0xe1, 0xd0],
+            }),
+            (Self::Yellow, false) => Some(PdfColorPalette {
+                bg: [0xfc, 0xf8, 0xe8],
+                text: [0x3d, 0x30, 0x10],
+            }),
+            (Self::Yellow, true) => Some(PdfColorPalette {
+                bg: [0x24, 0x21, 0x16],
+                text: [0xf2, 0xe9, 0xc9],
+            }),
+            (Self::Green, false) => Some(PdfColorPalette {
+                bg: [0xf1, 0xf8, 0xf2],
+                text: [0x16, 0x36, 0x1d],
+            }),
+            (Self::Green, true) => Some(PdfColorPalette {
+                bg: [0x17, 0x23, 0x1a],
+                text: [0xd5, 0xeb, 0xd9],
+            }),
+            (Self::Blue, false) => Some(PdfColorPalette {
+                bg: [0xf0, 0xf5, 0xfd],
+                text: [0x12, 0x29, 0x4a],
+            }),
+            (Self::Blue, true) => Some(PdfColorPalette {
+                bg: [0x16, 0x1e, 0x29],
+                text: [0xd6, 0xe4, 0xf7],
+            }),
+            (Self::Purple, false) => Some(PdfColorPalette {
+                bg: [0xf5, 0xf2, 0xfd],
+                text: [0x2b, 0x18, 0x4a],
+            }),
+            (Self::Purple, true) => Some(PdfColorPalette {
+                bg: [0x1f, 0x19, 0x29],
+                text: [0xe4, 0xd9, 0xf7],
+            }),
+            (Self::Pink, false) => Some(PdfColorPalette {
+                bg: [0xfd, 0xf1, 0xf7],
+                text: [0x4a, 0x16, 0x31],
+            }),
+            (Self::Pink, true) => Some(PdfColorPalette {
+                bg: [0x28, 0x18, 0x21],
+                text: [0xf7, 0xd8, 0xe8],
+            }),
+        }
+    }
+}
+
+/// Halo-free PDF pixel recolor + RGBA→BGRA8 swizzle in a single pass.
+///
+/// Near-achromatic pixels (`sat < 0.12`, including antialiased glyph fringe)
+/// are lerped cleanly between `palette.text` and `palette.bg` by luminance so
+/// dark-mode text never gets a dark halo. Genuinely saturated pixels (photos,
+/// charts, logos) blend smoothly back toward their original color above the
+/// saturation threshold.
+pub(super) fn recolor_rgba_to_bgra(buf: &mut [u8], palette: Option<PdfColorPalette>) {
+    let Some(p) = palette else {
+        for px in buf.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        return;
+    };
+    let (bg_r, bg_g, bg_b) = (p.bg[0] as f32, p.bg[1] as f32, p.bg[2] as f32);
+    let (tx_r, tx_g, tx_b) = (p.text[0] as f32, p.text[1] as f32, p.text[2] as f32);
+    const SAT_THRESHOLD: f32 = 0.12;
+    const INV_SAT_RANGE: f32 = 1.0 / (1.0 - SAT_THRESHOLD);
+
+    for px in buf.chunks_exact_mut(4) {
+        let r = px[0] as f32;
+        let g = px[1] as f32;
+        let b = px[2] as f32;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let lum = (max + min) * (1.0 / 510.0);
+        let sat = if max == 0.0 { 0.0 } else { (max - min) / max };
+
+        let mapped_r = tx_r + (bg_r - tx_r) * lum;
+        let mapped_g = tx_g + (bg_g - tx_g) * lum;
+        let mapped_b = tx_b + (bg_b - tx_b) * lum;
+
+        let (out_r, out_g, out_b) = if sat < SAT_THRESHOLD {
+            (mapped_r, mapped_g, mapped_b)
+        } else {
+            let blend = ((sat - SAT_THRESHOLD) * INV_SAT_RANGE).min(1.0);
+            (
+                mapped_r + (r - mapped_r) * blend,
+                mapped_g + (g - mapped_g) * blend,
+                mapped_b + (b - mapped_b) * blend,
+            )
+        };
+        px[0] = out_b.round().clamp(0.0, 255.0) as u8;
+        px[1] = out_g.round().clamp(0.0, 255.0) as u8;
+        px[2] = out_r.round().clamp(0.0, 255.0) as u8;
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct RenderedPdfPage {
     pub image: Arc<gpui::RenderImage>,
@@ -69,10 +291,22 @@ pub(super) struct PdfDocState {
     pub page_texts: Vec<Vec<PdfTextSpan>>,
     /// Vertical scroll offset (px) in the virtualized PDF viewport.
     pub scroll_offset: f32,
+    /// Vertical scroll offset (px) in the virtualized sidebar thumbnail strip.
+    pub thumb_scroll_offset: f32,
     /// Currently visible / selected page index (0-based).
     pub active_page: usize,
     /// Evicted GPU images queued for `window.drop_image(...)` on next paint.
     pub evicted_images: Vec<Arc<gpui::RenderImage>>,
+    /// Display-to-source page index mapping (`page_order[display_slot] = src_idx`).
+    pub page_order: Vec<usize>,
+    /// Last saved page order (on disk); used to compute dirty state.
+    pub saved_page_order: Vec<usize>,
+    /// Undo stack of previous `page_order` snapshots.
+    pub order_undo: Vec<Vec<usize>>,
+    /// Redo stack of undone `page_order` snapshots.
+    pub order_redo: Vec<Vec<usize>>,
+    /// The `PdfColorPalette` used for currently cached `pages` and `thumbnails`.
+    pub rendered_palette: Option<PdfColorPalette>,
 }
 
 pub(super) struct PdfDocSummary {
@@ -459,6 +693,7 @@ pub(super) fn render_pdf_page_scaled<'a>(
     page_idx: usize,
     base_scale: f32,
     max_edge: f32,
+    palette: Option<PdfColorPalette>,
 ) -> Option<RenderedPdfPage> {
     let page = pdf.pages().get(page_idx)?;
     let (pw, ph) = page.render_dimensions();
@@ -484,11 +719,9 @@ pub(super) fn render_pdf_page_scaled<'a>(
         return None;
     }
     // Rendered onto opaque white, so alpha is 255 everywhere (premul == unpremul).
-    // Swap R <-> B in-place to BGRA8 for `gpui::RenderImage`.
+    // Apply halo-free theme recoloring (if any) and swizzle RGBA -> BGRA8 in one pass.
     let mut bgra = pixmap.data_as_u8_slice().to_vec();
-    for px in bgra.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
+    recolor_rgba_to_bgra(&mut bgra, palette);
     let rgba_img = image::RgbaImage::from_raw(width, height, bgra)?;
     let frame = image::Frame::new(rgba_img);
     Some(RenderedPdfPage {
@@ -503,8 +736,9 @@ pub(super) fn render_pdf_page<'a>(
     pdf: &'a hayro::hayro_syntax::Pdf,
     cache: &hayro::RenderCache<'a>,
     page_idx: usize,
+    palette: Option<PdfColorPalette>,
 ) -> Option<RenderedPdfPage> {
-    render_pdf_page_scaled(pdf, cache, page_idx, 1.5, 1500.0)
+    render_pdf_page_scaled(pdf, cache, page_idx, 1.5, 1500.0, palette)
 }
 
 /// Lightweight low-resolution thumbnail render for the sidebar (`<= 240px`).
@@ -512,8 +746,9 @@ pub(super) fn render_pdf_thumbnail<'a>(
     pdf: &'a hayro::hayro_syntax::Pdf,
     cache: &hayro::RenderCache<'a>,
     page_idx: usize,
+    palette: Option<PdfColorPalette>,
 ) -> Option<RenderedPdfPage> {
-    render_pdf_page_scaled(pdf, cache, page_idx, 0.45, 240.0)
+    render_pdf_page_scaled(pdf, cache, page_idx, 0.45, 240.0, palette)
 }
 
 /// Read image bytes and dimensions away from the UI thread. Keep normal-sized
@@ -1285,6 +1520,107 @@ fn visible(points: &[(f32, f32)], x: f32, y: f32, w: f32, h: f32) -> bool {
     min_x <= x + w && max_x >= x && min_y <= y + h && max_y >= y
 }
 
+/// Reorder the pages of a PDF in memory according to `page_order`
+/// (`page_order[new_slot] = orig_page_idx`) using `lopdf`, preserving inherited
+/// page attributes (`MediaBox`, `CropBox`, `Rotate`, `Resources`) when
+/// flattening the `/Pages` tree.
+pub(super) fn save_reordered_pdf_bytes(
+    bytes: &[u8],
+    page_order: &[usize],
+) -> Result<Vec<u8>, String> {
+    let mut doc = lopdf::Document::load_mem(bytes).map_err(|e| format!("{e}"))?;
+    let pages_map = doc.get_pages();
+    let orig_ids: Vec<lopdf::ObjectId> = pages_map.values().copied().collect();
+    if page_order.len() != orig_ids.len() {
+        return Err("page_order length mismatch".into());
+    }
+    if page_order.iter().any(|&idx| idx >= orig_ids.len()) {
+        return Err("page_order index out of bounds".into());
+    }
+
+    let catalog_id = doc
+        .trailer
+        .get(b"Root")
+        .ok()
+        .and_then(|o| o.as_reference().ok())
+        .ok_or_else(|| "missing PDF catalog".to_string())?;
+    let pages_root_id = doc
+        .get_object(catalog_id)
+        .ok()
+        .and_then(|o| o.as_dict().ok())
+        .and_then(|d| d.get(b"Pages").ok())
+        .and_then(|o| o.as_reference().ok())
+        .ok_or_else(|| "missing PDF Pages root".to_string())?;
+
+    // Resolve inherited attributes from any intermediate /Pages nodes before
+    // flattening all page objects directly under `pages_root_id`.
+    let inherit_keys: [&[u8]; 4] = [b"MediaBox", b"CropBox", b"Rotate", b"Resources"];
+    let mut inherited: Vec<(lopdf::ObjectId, Vec<(&[u8], lopdf::Object)>)> = Vec::new();
+    for &page_id in &orig_ids {
+        let mut additions = Vec::new();
+        for &key in &inherit_keys {
+            let has_own = doc
+                .get_object(page_id)
+                .ok()
+                .and_then(|o| o.as_dict().ok())
+                .is_some_and(|d| d.has(key));
+            if has_own {
+                continue;
+            }
+            let mut cur = doc
+                .get_object(page_id)
+                .ok()
+                .and_then(|o| o.as_dict().ok())
+                .and_then(|d| d.get(b"Parent").ok())
+                .and_then(|o| o.as_reference().ok());
+            let mut depth = 0;
+            while let Some(id) = cur {
+                if depth > 32 {
+                    break;
+                }
+                depth += 1;
+                if let Ok(lopdf::Object::Dictionary(dict)) = doc.get_object(id) {
+                    if let Ok(val) = dict.get(key) {
+                        additions.push((key, val.clone()));
+                        break;
+                    }
+                    cur = dict.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
+                } else {
+                    break;
+                }
+            }
+        }
+        if !additions.is_empty() {
+            inherited.push((page_id, additions));
+        }
+    }
+    for (page_id, additions) in inherited {
+        if let Ok(lopdf::Object::Dictionary(dict)) = doc.get_object_mut(page_id) {
+            for (key, val) in additions {
+                dict.set(key, val);
+            }
+        }
+    }
+
+    let mut new_kids: Vec<lopdf::Object> = Vec::with_capacity(page_order.len());
+    for &src_idx in page_order {
+        let page_id = orig_ids[src_idx];
+        if let Ok(lopdf::Object::Dictionary(dict)) = doc.get_object_mut(page_id) {
+            dict.set("Parent", lopdf::Object::Reference(pages_root_id));
+        }
+        new_kids.push(lopdf::Object::Reference(page_id));
+    }
+
+    if let Ok(lopdf::Object::Dictionary(root_pages)) = doc.get_object_mut(pages_root_id) {
+        root_pages.set("Kids", lopdf::Object::Array(new_kids));
+        root_pages.set("Count", lopdf::Object::Integer(page_order.len() as i64));
+    }
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out).map_err(|e| format!("{e}"))?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1334,8 +1670,69 @@ mod tests {
 
         let pdf = hayro::hayro_syntax::Pdf::new(summary.bytes).expect("parse hayro pdf");
         let cache = hayro::RenderCache::new();
-        let page = render_pdf_page(&pdf, &cache, 0).expect("render page 0");
+        let page = render_pdf_page(&pdf, &cache, 0, None).expect("render page 0");
         assert_eq!(page.width, 300);
         assert_eq!(page.height, 450);
+    }
+
+    #[test]
+    fn recolor_rgba_to_bgra_remaps_achromatic_without_halo_and_preserves_color() {
+        let palette = PdfColorPreset::Theme.palette(ThemeMode::Dark).unwrap();
+        // Pixel 0: pure white (bg), Pixel 1: pure black (text), Pixel 2: vivid red (saturated)
+        let mut buf = vec![
+            255, 255, 255, 255, // white -> bg
+            0, 0, 0, 255,       // black -> text
+            255, 0, 0, 255,     // pure red -> preserved red (swizzled to BGRA)
+        ];
+        recolor_rgba_to_bgra(&mut buf, Some(palette));
+        // BGRA order: [b, g, r, a]
+        assert_eq!(&buf[0..3], &[palette.bg[2], palette.bg[1], palette.bg[0]]);
+        assert_eq!(&buf[4..7], &[palette.text[2], palette.text[1], palette.text[0]]);
+        assert_eq!(buf[10], 255); // red channel preserved at R (index 2 of pixel 2)
+        assert_eq!(buf[8], 0);    // blue channel stays 0
+    }
+
+    #[test]
+    fn save_reordered_pdf_bytes_persists_new_page_order() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let c1 = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+        let c2 = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 300.into()],
+            "Contents" => c1,
+        });
+        let p2 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 400.into(), 500.into()],
+            "Contents" => c2,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![p1.into(), p2.into()],
+                "Count" => 2,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut raw = Vec::new();
+        doc.save_to(&mut raw).expect("serialize 2-page pdf");
+        let reordered = save_reordered_pdf_bytes(&raw, &[1, 0]).expect("reorder pdf");
+        let reloaded = Document::load_mem(&reordered).expect("reload reordered pdf");
+        let pages: Vec<lopdf::ObjectId> = reloaded.get_pages().values().copied().collect();
+        assert_eq!(pages.len(), 2);
+        let box0 = page_media_box(&reloaded, pages[0]);
+        let box1 = page_media_box(&reloaded, pages[1]);
+        assert!((box0.2 - 400.0).abs() < 0.5);
+        assert!((box1.2 - 200.0).abs() < 0.5);
     }
 }

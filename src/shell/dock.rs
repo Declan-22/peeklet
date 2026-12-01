@@ -9,10 +9,13 @@ use gpui::{
 };
 
 use super::actions::OpenFolder;
-use super::panels::{DockSide, PanelKind};
+use super::panels::{
+    DockSide, ICON_BOOKMARKS, ICON_BOOKMARKS_EMPTY, ICON_FILES, ICON_UNBOOKMARK, PanelKind,
+};
 use super::root::{ProjectEntry, RootView};
 use super::syntax::is_code_path;
-use crate::theme::{ThemeMode, WEIGHT_MEDIUM};
+use super::tooltip::render_anchored_tooltip;
+use crate::theme::{ThemeMode, WEIGHT_MEDIUM, lerp_rgb, with_alpha};
 
 pub const DOCK_DEFAULT_WIDTH: f32 = 240.0;
 pub const DOCK_HANDLE_WIDTH: f32 = 10.0;
@@ -144,90 +147,415 @@ impl DockView {
         }
     }
 
-    fn render_body(&self, cx: &mut App) -> AnyElement {
+    fn render_body(&self, window: &gpui::Window, cx: &mut App) -> AnyElement {
         match self.visible {
             PanelKind::Files => self.render_project(cx),
+            PanelKind::Bookmarks => self.render_bookmarks(cx),
             PanelKind::Info => self.render_info(cx),
-            PanelKind::PdfPages => self.render_pdf_pages(cx),
+            PanelKind::PdfPages => self.render_pdf_pages(window, cx),
         }
     }
 
-    fn render_pdf_pages(&self, cx: &mut App) -> AnyElement {
+    fn render_bookmarks(&self, cx: &mut App) -> AnyElement {
         let Some(entity) = self.root.upgrade() else {
             return div().into_any_element();
         };
         let t = *crate::theme::active(cx);
-        let (pages, active_page) = entity.read(cx).pdf_page_assets();
-        let root_weak = self.root.clone();
+        let (bookmarks, active_path, hovered_row, hovered_btn, tooltip_display, tooltip_progress) = {
+            let view = entity.read(cx);
+            (
+                view.bookmarked_paths(),
+                view.active_tab_path().map(str::to_string),
+                view.hovered_bookmark_row,
+                view.hovered_bookmark_btn,
+                view.toolbar_tooltip_display,
+                view.toolbar_tooltip_progress,
+            )
+        };
+
+        if bookmarks.is_empty() {
+            return div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .px(px(18.))
+                .gap(px(6.))
+                .child(
+                    svg()
+                        .data(ICON_BOOKMARKS_EMPTY)
+                        .w(px(34.))
+                        .h(px(34.))
+                        .mb(px(4.))
+                        .text_color(rgba(t.text_faint)),
+                )
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgba(t.text_primary))
+                        .text_center()
+                        .child("No bookmarked tabs yet."),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .text_color(rgba(t.text_muted))
+                        .text_center()
+                        .child("Your bookmarked tabs will appear here once you bookmark your first tab."),
+                )
+                .into_any_element();
+        }
+
+        let weak = self.root.clone();
+        let root_list_leave = self.root.clone();
         div()
+            .id("bookmarks-list")
+            .w_full()
             .flex()
             .flex_col()
-            .items_center()
-            .gap(px(8.))
-            .px(px(8.))
-            .pt(px(4.))
-            .pb(px(12.))
-            .children(pages.into_iter().enumerate().map(move |(page, (image, width, height))| {
-                let is_active = page == active_page;
-                let max_w = 168.0_f32;
-                let max_h = 212.0_f32;
-                let aspect = width.max(1.0) / height.max(1.0);
-                let (thumb_w, thumb_h) = if max_w / aspect <= max_h {
-                    (max_w, max_w / aspect)
-                } else {
-                    (max_h * aspect, max_h)
-                };
-                let root_click = root_weak.clone();
+            .gap(px(4.))
+            .px(px(6.))
+            .on_hover(move |hovered, _, cx| {
+                if !*hovered {
+                    let _ = root_list_leave.update(cx, |root, cx| {
+                        root.clear_bookmark_hover();
+                        cx.notify();
+                    });
+                }
+            })
+            .child(
                 div()
-                    .id(format!("pdf-page-thumb-{page}"))
-                    .flex_shrink_0()
-                    .px(px(6.))
-                    .pt(px(6.))
-                    .pb(px(4.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .when(is_active, |d| d.bg(rgba(t.bg_active)))
-                    .when(!is_active, |d| d.hover(|s| s.bg(rgba(t.bg_hover))))
                     .flex()
-                    .flex_col()
+                    .flex_row()
                     .items_center()
-                    .gap(px(2.))
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        let _ = root_click.update(cx, |root, cx| {
-                            root.jump_to_pdf_page(page, window, cx);
+                    .gap(px(5.))
+                    .px(px(4.))
+                    .pb(px(3.))
+                    .child(
+                        svg()
+                            .data(ICON_BOOKMARKS)
+                            .w(px(12.))
+                            .h(px(12.))
+                            .flex_shrink_0()
+                            .text_color(rgba(t.text_faint)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgba(t.text_faint))
+                            .child("Bookmarked Tabs"),
+                    ),
+            )
+            .children(bookmarks.into_iter().enumerate().map(|(i, path)| {
+                let title = std::path::Path::new(&path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+                let is_active = active_path.as_deref().is_some_and(|p| {
+                    if cfg!(target_os = "windows") {
+                        p.eq_ignore_ascii_case(&path)
+                    } else {
+                        p == path
+                    }
+                });
+                let is_row_hovered = hovered_row == Some(i);
+                let row_fade_key = format!("bookmark-row-{i}");
+                let btn_fade_key = format!("bookmark-unbtn-{i}");
+                let (row_fade, btn_fade) = {
+                    let view = entity.read(cx);
+                    (view.fade(&row_fade_key), view.fade(&btn_fade_key))
+                };
+                let (row_bg, row_border) = if is_active {
+                    (t.bg_hover, t.border_strong)
+                } else {
+                    (
+                        lerp_rgb(t.bg_canvas, t.bg_sunken, row_fade),
+                        lerp_rgb(t.border_subtle, t.border_color, row_fade),
+                    )
+                };
+                let btn_hover_bg = t.bg_hover;
+
+                let root_open = weak.clone();
+                let root_row_hover = weak.clone();
+                let root_unbm_hover = weak.clone();
+                let root_unbm_click = weak.clone();
+                let path_open = path.clone();
+                let path_remove = path;
+
+                div()
+                    .id(format!("bookmark-tab-{i}"))
+                    .w_full()
+                    .h(px(30.))
+                    .pl(px(10.))
+                    .pr(px(6.))
+                    .rounded(px(8.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(rgba(row_border))
+                    .bg(rgba(row_bg))
+                    .on_hover(move |hovered, _, cx| {
+                        let _ = root_row_hover.update(cx, |root, cx| {
+                            root.animate_fade(&row_fade_key, if *hovered { 1.0 } else { 0.0 }, cx);
+                            if *hovered {
+                                root.hovered_bookmark_row = Some(i);
+                            } else if root.hovered_bookmark_row == Some(i) {
+                                root.hovered_bookmark_row = None;
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = root_open.update(cx, |root, cx| {
+                            root.open_file_path(path_open.clone(), cx);
                         });
                         cx.stop_propagation();
                     })
                     .child(
                         div()
-                            .w(px(thumb_w))
-                            .h(px(thumb_h))
-                            .rounded(px(6.))
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(rgba(t.border_color))
-                            .bg(rgba(0xffffffff))
-                            .when_some(image, |d, img_handle| {
-                                d.child(
-                                    img(ImageSource::Render(img_handle))
-                                        .size_full()
-                                        .rounded(px(5.))
-                                        .object_fit(ObjectFit::Fill),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(if is_active {
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_sm()
+                            .font_weight(WEIGHT_MEDIUM)
+                            .text_color(rgba(if is_active || is_row_hovered {
                                 t.text_primary
                             } else {
-                                t.text_muted
+                                t.text_secondary
                             }))
-                            .child(format!("{}", page + 1)),
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(title),
                     )
+                    .child({
+                        let is_btn_hovered = hovered_btn == Some(i);
+                        let btn = div()
+                            .id(format!("bookmark-remove-{i}"))
+                            .w(px(16.))
+                            .min_w(px(16.))
+                            .h(px(16.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .opacity(if is_row_hovered { 1.0 } else { 0.0 })
+                            .bg(rgba(with_alpha(btn_hover_bg, btn_fade)))
+                            .on_hover(move |hovered, _, cx| {
+                                let _ = root_unbm_hover.update(cx, |root, cx| {
+                                    root.animate_fade(
+                                        &btn_fade_key,
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        cx,
+                                    );
+                                    if *hovered {
+                                        root.hovered_bookmark_btn = Some(i);
+                                        root.set_toolbar_tooltip_hover(
+                                            Some("bookmark-unbookmark"),
+                                            cx,
+                                        );
+                                    } else {
+                                        if root.hovered_bookmark_btn == Some(i) {
+                                            root.hovered_bookmark_btn = None;
+                                        }
+                                        root.clear_toolbar_tooltip_hover(
+                                            "bookmark-unbookmark",
+                                            cx,
+                                        );
+                                    }
+                                });
+                            })
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = root_unbm_click.update(cx, |root, cx| {
+                                    root.dismiss_toolbar_tooltip("bookmark-unbookmark", cx);
+                                    root.remove_bookmark_path(&path_remove, cx);
+                                });
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                svg()
+                                    .data(ICON_UNBOOKMARK)
+                                    .w(px(13.))
+                                    .h(px(13.))
+                                    .text_color(rgba(lerp_rgb(
+                                        t.text_faint,
+                                        t.text_secondary,
+                                        btn_fade,
+                                    ))),
+                            );
+                        let mut btn_wrap = div().relative().flex_shrink_0().child(btn);
+                        if is_btn_hovered
+                            && tooltip_display == Some("bookmark-unbookmark")
+                            && tooltip_progress > 0.005
+                        {
+                            btn_wrap = btn_wrap.child(render_anchored_tooltip(
+                                "Unbookmark",
+                                None,
+                                tooltip_progress,
+                                &t,
+                            ));
+                        }
+                        btn_wrap
+                    })
                     .into_any_element()
             }))
+            .into_any_element()
+    }
+
+    fn render_pdf_pages(&self, window: &gpui::Window, cx: &mut App) -> AnyElement {
+        let Some(entity) = self.root.upgrade() else {
+            return div().into_any_element();
+        };
+        let t = *crate::theme::active(cx);
+        let view_h = (window.viewport_size().height.as_f32()
+            - super::chrome::TOP_BAR_HEIGHT
+            - super::chrome::BOTTOM_BAR_HEIGHT
+            - 16.0)
+            .max(120.0);
+        let ((visible_thumbs, active_page, thumb_scroll), reorder, slide_offsets, thumb_bg) = {
+            let view = entity.read(cx);
+            let bg = view
+                .pdf_color_preset
+                .palette(crate::theme::mode(cx))
+                .map(|p| p.bg_rgba())
+                .unwrap_or(0xffffffff);
+            (
+                view.pdf_visible_thumbs(view_h),
+                view.pdf_page_reorder.clone(),
+                view.pdf_thumb_slide_offsets.clone(),
+                bg,
+            )
+        };
+        let any_dragging = reorder.is_some();
+        let root_weak = self.root.clone();
+        let root_wheel = self.root.clone();
+
+        // Build non-dragged visible thumbnails first, then append the dragged
+        // thumbnail last so it floats cleanly above sliding siblings.
+        let mut normal_cards: Vec<AnyElement> = Vec::with_capacity(visible_thumbs.len());
+        let mut dragged_card: Option<AnyElement> = None;
+
+        for item in visible_thumbs {
+            let display_idx = item.display_idx;
+            let src_page = item.src_page;
+            let is_active = display_idx == active_page;
+            let is_dragging = reorder
+                .as_ref()
+                .is_some_and(|d| d.active && d.src_page == src_page);
+            let is_pressed = reorder
+                .as_ref()
+                .is_some_and(|d| d.src_page == src_page);
+            let visual_dy = if is_dragging {
+                reorder.as_ref().map(|d| d.offset_y).unwrap_or(0.0)
+            } else {
+                slide_offsets.get(&src_page).copied().unwrap_or(0.0)
+            };
+            let top_y = item.y_top - thumb_scroll + visual_dy;
+            let root_down = root_weak.clone();
+
+            let card = div()
+                .absolute()
+                .top(px(top_y))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id(format!("pdf-page-thumb-{src_page}"))
+                        .flex_shrink_0()
+                        .px(px(6.))
+                        .pt(px(6.))
+                        .pb(px(4.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .when(is_active || is_pressed, |d| d.bg(rgba(t.bg_active)))
+                        .when(!is_active && !is_pressed && !any_dragging, |d| {
+                            d.hover(|s| s.bg(rgba(t.bg_hover)))
+                        })
+                        .when(is_dragging, |d| d.shadow(vec![t.shadow_md()]))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(2.))
+                        .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                            let _ = root_down.update(cx, |root, cx| {
+                                root.begin_pdf_page_reorder(
+                                    src_page,
+                                    ev.position.y.as_f32(),
+                                    cx,
+                                );
+                            });
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .w(px(item.thumb_w))
+                                .h(px(item.thumb_h))
+                                .rounded(px(6.))
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(rgba(t.border_color))
+                                .bg(rgba(thumb_bg))
+                                .when_some(item.image, |d, img_handle| {
+                                    d.child(
+                                        img(ImageSource::Render(img_handle))
+                                            .size_full()
+                                            .rounded(px(5.))
+                                            .object_fit(ObjectFit::Fill),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(if is_active || is_dragging {
+                                    t.text_primary
+                                } else {
+                                    t.text_muted
+                                }))
+                                .child(format!("{}", display_idx + 1)),
+                        ),
+                )
+                .into_any_element();
+
+            if is_dragging {
+                dragged_card = Some(card);
+            } else {
+                normal_cards.push(card);
+            }
+        }
+        if let Some(card) = dragged_card {
+            normal_cards.push(card);
+        }
+
+        div()
+            .id("pdf-pages-viewport")
+            .relative()
+            .flex_1()
+            .w_full()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .on_scroll_wheel(move |ev: &gpui::ScrollWheelEvent, _, cx| {
+                let delta_y = match ev.delta {
+                    gpui::ScrollDelta::Lines(l) => l.y * 44.0,
+                    gpui::ScrollDelta::Pixels(p) => p.y.as_f32(),
+                };
+                let _ = root_wheel.update(cx, |root, cx| {
+                    root.scroll_pdf_thumbs(delta_y, view_h, cx);
+                });
+                cx.stop_propagation();
+            })
+            .children(normal_cards)
             .into_any_element()
     }
 
@@ -280,15 +608,32 @@ impl DockView {
             .when_some(root_name, |panel, name| {
                 panel.child(
                     div()
-                        .px(px(12.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .px(px(10.))
                         .pb(px(6.))
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgba(t.text_muted))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(name),
+                        .child(
+                            svg()
+                                .data(ICON_FILES)
+                                .w(px(13.))
+                                .h(px(13.))
+                                .flex_shrink_0()
+                                .text_color(rgba(t.text_faint)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgba(t.text_faint))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(name),
+                        ),
                 )
             })
             .when(entries.is_empty(), |panel| {
@@ -556,11 +901,12 @@ fn project_row(
 }
 
 impl gpui::RenderOnce for DockView {
-    fn render(self, _window: &mut gpui::Window, cx: &mut App) -> impl gpui::IntoElement {
+    fn render(self, window: &mut gpui::Window, cx: &mut App) -> impl gpui::IntoElement {
         let t = *crate::theme::active(cx);
         let root = self.root.clone();
         let side = self.side;
-        let body = self.render_body(cx);
+        let is_pdf_pages = self.visible == PanelKind::PdfPages;
+        let body = self.render_body(window, cx);
 
         // Invisible overlay straddling the dock's inner edge: 2px over the
         // dock, 3px over the manuscript. No hover effect — the cursor
@@ -622,9 +968,12 @@ impl gpui::RenderOnce for DockView {
                     .id("dock-body-scroll")
                     .flex_1()
                     .min_h(px(0.))
+                    .flex()
+                    .flex_col()
                     .pt(px(8.))
                     .pb(px(8.))
-                    .overflow_y_scroll()
+                    .when(!is_pdf_pages, |d| d.overflow_y_scroll())
+                    .when(is_pdf_pages, |d| d.overflow_hidden())
                     .child(body),
             );
 

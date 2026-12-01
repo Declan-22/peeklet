@@ -64,8 +64,8 @@ pub const LIGHT: Palette = {
     const N1: u32 = 0xf2f2efff; // oklch(0.960 0.004 95) — sunken
     const N2: u32 = 0xf9f8f6ff; // oklch(0.980 0.003 95) — canvas
     const N3: u32 = 0xfdfdfcff; // oklch(0.994 0.002 95) — elevated
-    const N4: u32 = 0xf1f0edff; // oklch(0.956 0.004 95) — hover
-    const N5: u32 = 0xecece9ff; // oklch(0.942 0.004 95) — active
+    const N4: u32 = 0xeeede9ff; // oklch(0.946 0.004 95) — hover
+    const N5: u32 = 0xe5e4e0ff; // oklch(0.920 0.005 95) — active
     const N6: u32 = 0xe6e5e1ff; // oklch(0.922 0.005 95) — border_subtle
     const N7: u32 = 0xdad9d5ff; // oklch(0.885 0.006 95) — border_color
     const N8: u32 = 0xc4c2bdff; // oklch(0.815 0.007 95) — border_strong
@@ -90,7 +90,7 @@ pub const LIGHT: Palette = {
         text_muted: N10,
         text_faint: N9,
 
-        accent_subtle: 0xe6effbff, // oklch(0.945 0.022 252) — #E6EFFB (quiet tint bg)
+        accent_subtle: 0xecf3fcff, // oklch(0.960 0.018 252) — #ECF3FC (quiet tint bg)
         accent_fill: 0xa9d0fbff,   // oklch(0.844 0.073 251) — #A9D0FB (pastel fill)
         accent: 0x3b76c4ff,        // oklch(0.560 0.130 255) — #3B76C4 (main readable accent)
         accent_strong: 0x071c47ff, // oklch(0.241 0.085 262) — #071C47 (deep accent ink)

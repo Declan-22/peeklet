@@ -30,7 +30,7 @@ use super::md_actions::{
     smart_type_char, table_row_kind,
 };
 use super::media_io::{
-    InkRenderCache, LoadedImage, PdfDocState, bake_annotated_image, file_name_of,
+    InkRenderCache, PdfColorPreset, PdfDocState, bake_annotated_image, file_name_of,
 };
 use super::media_view::{CropHandle, PdfSelection};
 use super::modals::{modal_button, settings_tab_button, settings_toggle};
@@ -47,6 +47,8 @@ pub struct Tab {
     pub title: String,
     /// Backing file path, if any. Write-through keeps it in sync.
     pub path: Option<String>,
+    /// Pinned tabs stay grouped at the start of the tab bar.
+    pub pinned: bool,
 }
 
 #[derive(Clone)]
@@ -98,6 +100,16 @@ pub(crate) struct TabReorderDrag {
     pub origin_x: f32,
     pub offset_x: f32,
     pub active: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PdfPageReorderDrag {
+    pub path: String,
+    pub src_page: usize,
+    pub origin_y: f32,
+    pub offset_y: f32,
+    pub active: bool,
+    pub initial_order: Vec<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -387,15 +399,26 @@ pub struct RootView {
     next_tab_id: usize,
     visible_left: Option<PanelKind>,
     visible_right: Option<PanelKind>,
+    /// Per-tab remembered left sidebar panel so switching between e.g. a PDF
+    /// tab and a code tab restores each tab's own sidebar panel automatically.
+    tab_sidebar_panels: HashMap<usize, PanelKind>,
     left_width: f32,
     left_sidebar_progress: f32,
     left_sidebar_target: f32,
     left_sidebar_animating: bool,
+    /// Animated index of the active left-sidebar switcher button (0.0 = Explorer, 1.0 = Pages).
+    pub sidebar_toggle_pos: f32,
+    sidebar_toggle_target: f32,
+    sidebar_toggle_animating: bool,
     right_width: f32,
     /// Active dock drag: (side being resized, last cursor x, window width).
     /// Widths are unclamped; the only rule is the docks never overlap.
     drag: Option<(DockSide, f32, f32)>,
     pub(super) recent_files: Vec<String>,
+    /// Bookmarked file paths saved for quick reopening.
+    pub(super) bookmarked_tabs: Vec<String>,
+    pub(crate) hovered_bookmark_row: Option<usize>,
+    pub(crate) hovered_bookmark_btn: Option<usize>,
     project_root: Option<std::path::PathBuf>,
     project_expanded: HashSet<std::path::PathBuf>,
     cached_project_entries: Rc<Vec<ProjectEntry>>,
@@ -410,7 +433,15 @@ pub struct RootView {
     pub(crate) tab_viewport_width: Rc<std::cell::Cell<f32>>,
     tab_slide_animating: bool,
     pub(crate) hovered_close_tab: Option<usize>,
+    pub(crate) hovered_pin_tab: Option<usize>,
+    /// Active tab right-click context menu: `(tab_id, window_x, window_y)`.
+    pub(super) tab_context_menu: Option<(usize, f32, f32)>,
+    /// Pop-in animation progress (`0.0..=1.0`) for `tab_context_menu`.
+    pub(super) tab_context_menu_progress: f32,
     pub(super) store: Store,
+    /// When true (`--new-window` pop-out workspace), this window starts fresh
+    /// and never overwrites the primary window's persisted tabs or dock layout.
+    ephemeral_session: bool,
     pub(super) image_assets: HashMap<String, (Arc<gpui::Image>, u32, u32)>,
     pub(super) image_loading: HashSet<String>,
     pub(super) image_load_errors: HashSet<String>,
@@ -419,6 +450,17 @@ pub struct RootView {
     pub(super) pdf_load_errors: HashSet<String>,
     pub(super) pdf_selection: Option<PdfSelection>,
     pub(super) pdf_page_bounds: Rc<std::cell::RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
+    pub(crate) pdf_page_reorder: Option<PdfPageReorderDrag>,
+    pub(crate) pdf_thumb_slide_offsets: HashMap<usize, f32>,
+    pub(crate) pdf_thumb_heights: Rc<std::cell::RefCell<HashMap<usize, f32>>>,
+    pub(super) pdf_thumb_slide_animating: bool,
+    /// Active PDF recoloring preset (persisted in SQLite under `pdf.color_preset`).
+    pub pdf_color_preset: PdfColorPreset,
+    /// Whether the toolbar PDF Colors modal is logically open.
+    pub pdf_color_popup_open: bool,
+    /// Open/close fade progress in `0.0..=1.0` for the PDF Colors modal.
+    pub pdf_color_popup_progress: f32,
+    pdf_color_popup_animating: bool,
     pub(super) image_zoom: f32,
     pub(super) image_zoom_target: f32,
     pub(super) image_pan: (f32, f32),
@@ -576,6 +618,12 @@ pub struct RootView {
     pub toolbar_tooltip_progress: f32,
     toolbar_tooltip_animating: bool,
     toolbar_tooltip_gen: u64,
+    /// True once a tooltip has opened in the current bar scrub, allowing
+    /// sibling buttons to show their tooltips immediately without delay.
+    toolbar_tooltip_warm: bool,
+    /// Button ID suppressed after clicking until the cursor leaves and re-enters it.
+    toolbar_tooltip_suppressed: Option<&'static str>,
+    toolbar_tooltip_cool_gen: u64,
     /// Cached printable-ASCII glyph widths per font family for O(N) zero-shaping
     /// line wrapping while resizing the sidebar or split divider on large wrapped files.
     ascii_char_widths: HashMap<&'static str, ([f32; 128], f32)>,
@@ -598,15 +646,22 @@ pub enum SaveStep {
 }
 
 impl RootView {
-    pub fn new(cx: &mut Context<Self>, store: Store) -> Self {
+    pub fn new(cx: &mut Context<Self>, store: Store, ephemeral_session: bool) -> Self {
         // Restore tabs: a tab with a path reopens its file (content
         // preloaded), a tab without one is an empty placeholder.
+        // Pop-out `--new-window` instances start with a clean tab list so they
+        // only open the requested file(s) without disturbing the main workspace.
         let mut tabs: Vec<Tab> = Vec::new();
         let mut next_tab_id = 0;
         let mut preloaded: HashMap<usize, String> = HashMap::new();
         let mut saved_hashes: HashMap<usize, (usize, u64)> = HashMap::new();
         let mut dirty_restored: HashSet<usize> = HashSet::new();
-        for record in store.tabs() {
+        let stored_tabs = if ephemeral_session {
+            Vec::new()
+        } else {
+            store.tabs()
+        };
+        for record in stored_tabs {
             if let Some(path) = record.path.as_ref() {
                 let title = std::path::Path::new(path)
                     .file_name()
@@ -632,14 +687,24 @@ impl RootView {
                     disk_content
                 };
                 preloaded.insert(next_tab_id, content);
-                tabs.push(Tab { id: next_tab_id, title, path: Some(path.clone()) });
+                tabs.push(Tab {
+                    id: next_tab_id,
+                    title,
+                    path: Some(path.clone()),
+                    pinned: record.pinned,
+                });
             } else {
-                tabs.push(Tab { id: next_tab_id, title: record.title, path: None });
+                tabs.push(Tab {
+                    id: next_tab_id,
+                    title: record.title,
+                    path: None,
+                    pinned: record.pinned,
+                });
             }
             next_tab_id += 1;
         }
         if tabs.is_empty() {
-            tabs.push(Tab { id: 0, title: "Welcome".into(), path: None });
+            tabs.push(Tab { id: 0, title: "Welcome".into(), path: None, pinned: false });
             next_tab_id = 1;
         }
         let active_tab = store
@@ -659,11 +724,19 @@ impl RootView {
             .get("recents")
             .map(|v| v.split('\n').filter(|s| !s.is_empty()).map(str::to_string).collect())
             .unwrap_or_default();
+        let bookmarked_tabs: Vec<String> = store
+            .get("bookmarks")
+            .map(|v| v.split('\n').filter(|s| !s.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default();
         let wrap_text_files = store.get("editor.wrap_text_files").map(|v| v == "true").unwrap_or(true);
         let wrap_code_files = store.get("editor.wrap_code_files").map(|v| v == "true").unwrap_or(false);
         let line_numbers = store.get("editor.line_numbers").map(|v| v == "true").unwrap_or(true);
         let syntax_highlighting = store.get("editor.syntax_highlighting").map(|v| v == "true").unwrap_or(true);
         let windows_open_with = store.get("windows.open_with").as_deref() != Some("disabled");
+        let pdf_color_preset = store
+            .get("pdf.color_preset")
+            .map(|v| PdfColorPreset::from_str(&v))
+            .unwrap_or(PdfColorPreset::Default);
         let md_font = store
             .get("markdown.font")
             .as_deref()
@@ -684,13 +757,20 @@ impl RootView {
             next_tab_id,
             visible_left,
             visible_right,
+            tab_sidebar_panels: HashMap::new(),
             left_width: width("panels.left.width", DOCK_DEFAULT_WIDTH),
             left_sidebar_progress: if visible_left.is_some() { 1.0 } else { 0.0 },
             left_sidebar_target: if visible_left.is_some() { 1.0 } else { 0.0 },
             left_sidebar_animating: false,
+            sidebar_toggle_pos: Self::sidebar_panel_index(visible_left),
+            sidebar_toggle_target: Self::sidebar_panel_index(visible_left),
+            sidebar_toggle_animating: false,
             right_width: width("panels.right.width", DOCK_DEFAULT_WIDTH),
             drag: None,
             recent_files,
+            bookmarked_tabs,
+            hovered_bookmark_row: None,
+            hovered_bookmark_btn: None,
             project_root,
             project_expanded,
             cached_project_entries: Rc::new(Vec::new()),
@@ -703,7 +783,11 @@ impl RootView {
             tab_viewport_width: Rc::new(std::cell::Cell::new(0.0)),
             tab_slide_animating: false,
             hovered_close_tab: None,
+            hovered_pin_tab: None,
+            tab_context_menu: None,
+            tab_context_menu_progress: 0.0,
             store,
+            ephemeral_session,
             image_assets: HashMap::new(),
             image_loading: HashSet::new(),
             image_load_errors: HashSet::new(),
@@ -712,6 +796,14 @@ impl RootView {
             pdf_load_errors: HashSet::new(),
             pdf_selection: None,
             pdf_page_bounds: Rc::new(std::cell::RefCell::new(HashMap::new())),
+            pdf_page_reorder: None,
+            pdf_thumb_slide_offsets: HashMap::new(),
+            pdf_thumb_heights: Rc::new(std::cell::RefCell::new(HashMap::new())),
+            pdf_thumb_slide_animating: false,
+            pdf_color_preset,
+            pdf_color_popup_open: false,
+            pdf_color_popup_progress: 0.0,
+            pdf_color_popup_animating: false,
             image_zoom: 1.0,
             image_zoom_target: 1.0,
             image_pan: (0.0, 0.0),
@@ -799,6 +891,9 @@ impl RootView {
             toolbar_tooltip_progress: 0.0,
             toolbar_tooltip_animating: false,
             toolbar_tooltip_gen: 0,
+            toolbar_tooltip_warm: false,
+            toolbar_tooltip_suppressed: None,
+            toolbar_tooltip_cool_gen: 0,
             ascii_char_widths: HashMap::new(),
             active_menu: None,
             menu_animation: 0.0,
@@ -845,7 +940,9 @@ impl RootView {
     /// Which dock a panel opens in.
     fn dock_of(kind: PanelKind) -> DockSide {
         match kind {
-            PanelKind::Files | PanelKind::Info | PanelKind::PdfPages => DockSide::Left,
+            PanelKind::Files | PanelKind::Bookmarks | PanelKind::Info | PanelKind::PdfPages => {
+                DockSide::Left
+            }
         }
     }
 
@@ -899,22 +996,50 @@ impl RootView {
     }
 
     fn save_layout(&self) {
+        self.store.set("recents", &self.recent_files.join("\n"));
+        self.store.set("bookmarks", &self.bookmarked_tabs.join("\n"));
+        if self.ephemeral_session {
+            return;
+        }
         let opt = |v: Option<PanelKind>| v.map(|k| k.key()).unwrap_or("");
         self.store.set("panels.left.visible", opt(self.visible_left));
         self.store.set("panels.right.visible", opt(self.visible_right));
         self.store.set("panels.left.width", &self.left_width.to_string());
         self.store.set("panels.right.width", &self.right_width.to_string());
         self.store.set("tabs.active", &self.active_tab.to_string());
-        self.store.set("recents", &self.recent_files.join("\n"));
         let records: Vec<TabRecord> = self
             .tabs
             .iter()
-            .map(|t| TabRecord { title: t.title.clone(), path: t.path.clone() })
+            .map(|t| TabRecord {
+                title: t.title.clone(),
+                path: t.path.clone(),
+                pinned: t.pinned,
+            })
             .collect();
         self.store.set_tabs(&records);
     }
 
     // ----- tabs -----
+
+    fn sync_sidebar_for_active_tab(&mut self) {
+        if self.visible_left.is_none() {
+            return;
+        }
+        let is_pdf = self.active_is_pdf();
+        let remembered = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| self.tab_sidebar_panels.get(&tab.id).copied());
+        let mut target = remembered.unwrap_or(PanelKind::Files);
+        if target == PanelKind::PdfPages && !is_pdf {
+            target = PanelKind::Files;
+        }
+        self.visible_left = Some(target);
+        self.clear_bookmark_hover();
+        let idx = Self::sidebar_panel_index(Some(target));
+        self.sidebar_toggle_pos = idx;
+        self.sidebar_toggle_target = idx;
+    }
 
     pub fn activate_tab(&mut self, id: usize, cx: &mut Context<Self>) {
         if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
@@ -925,11 +1050,14 @@ impl RootView {
             self.image_pan_target = (0.0, 0.0);
             self.image_drag = None;
             self.image_context_menu = None;
+            self.tab_context_menu = None;
+            self.set_pdf_color_popup(false, cx);
             self.image_crop_rect = None;
             self.image_crop_drag = None;
             if self.image_toolbar_tool == 5 {
                 self.image_toolbar_tool = 0;
             }
+            self.sync_sidebar_for_active_tab();
             self.save_layout();
             cx.notify();
         }
@@ -958,6 +1086,22 @@ impl RootView {
                 self.image_strokes.remove(path);
                 self.image_history.remove(path);
                 self.store.set(&format!("dirty:{}", path), "0");
+            } else if viewer_kind(Some(path)) == ViewerKind::Pdf {
+                if self.dirty_tabs.contains(&id) {
+                    if let Some(doc) = self.pdf_docs.get(path) {
+                        let encoded = doc
+                            .page_order
+                            .iter()
+                            .map(|n| n.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        self.store.set(&format!("pdf_order:{}", path), &encoded);
+                        self.store.set(&format!("dirty:{}", path), "1");
+                    }
+                } else {
+                    self.store.set(&format!("pdf_order:{}", path), "");
+                    self.store.set(&format!("dirty:{}", path), "0");
+                }
             } else if self.dirty_tabs.contains(&id) {
                 if let Some(ed) = self.editors.get(&id) {
                     self.store.set(&format!("buffer:{}", path), &ed.text_string());
@@ -970,6 +1114,7 @@ impl RootView {
         self.dirty_tabs.remove(&id);
         self.saved_text_hash.remove(&id);
         self.editors.remove(&id);
+        self.tab_sidebar_panels.remove(&id);
         if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
             self.tabs.remove(i);
             if self.tabs.is_empty() {
@@ -977,10 +1122,19 @@ impl RootView {
                     id: self.next_tab_id,
                     title: "Welcome".into(),
                     path: None,
+                    pinned: false,
                 });
                 self.next_tab_id += 1;
+                self.active_tab = 0;
+            } else if i < self.active_tab {
+                // Keep the user on the exact same active tab as it shifts left.
+                self.active_tab -= 1;
+            } else if i == self.active_tab {
+                // Closing the active tab selects the tab to its right (now at `i`),
+                // or the new last tab if the rightmost tab was closed.
+                self.active_tab = i.min(self.tabs.len() - 1);
             }
-            self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+            self.sync_sidebar_for_active_tab();
             self.save_layout();
             cx.notify();
         }
@@ -992,13 +1146,287 @@ impl RootView {
             self.close_tab(id, cx);
         }
     }
+
+    /// Close every tab except `keep_id` (making `keep_id` the active tab).
+    pub fn close_other_tabs(&mut self, keep_id: usize, cx: &mut Context<Self>) {
+        let other_ids: Vec<usize> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != keep_id)
+            .map(|t| t.id)
+            .collect();
+        for id in other_ids {
+            self.close_tab_force(id, cx);
+        }
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == keep_id) {
+            self.active_tab = idx;
+            self.sync_sidebar_for_active_tab();
+            self.save_layout();
+            cx.notify();
+        }
+    }
+
+    /// Toggle whether tab `id` is pinned. Pinned tabs stay grouped at the start
+    /// of the tab bar; unpinning moves the tab to the start of the unpinned group.
+    pub fn toggle_pin_tab(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let active_id = self.tabs.get(self.active_tab).map(|t| t.id);
+        let mut tab = self.tabs.remove(idx);
+        tab.pinned = !tab.pinned;
+        let pinned_count = self.tabs.iter().filter(|t| t.pinned).count();
+        // When pinning, place at the end of the pinned group (index 0 if first pinned);
+        // when unpinning, place right after the remaining pinned tabs.
+        let target_idx = pinned_count;
+        self.tabs.insert(target_idx, tab);
+        if let Some(aid) = active_id {
+            if let Some(new_active) = self.tabs.iter().position(|t| t.id == aid) {
+                self.active_tab = new_active;
+            }
+        }
+        if self.hovered_pin_tab == Some(id) {
+            self.hovered_pin_tab = None;
+        }
+        self.save_layout();
+        cx.notify();
+    }
+
+    pub fn is_path_bookmarked(&self, path: &str) -> bool {
+        self.bookmarked_tabs.iter().any(|p| {
+            if cfg!(target_os = "windows") {
+                p.eq_ignore_ascii_case(path)
+            } else {
+                p == path
+            }
+        })
+    }
+
+    pub(crate) fn bookmarked_paths(&self) -> Vec<String> {
+        self.bookmarked_tabs.clone()
+    }
+
+    pub fn remove_bookmark_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.bookmarked_tabs.retain(|p| {
+            if cfg!(target_os = "windows") {
+                !p.eq_ignore_ascii_case(path)
+            } else {
+                p != path
+            }
+        });
+        self.clear_bookmark_hover();
+        self.save_layout();
+        cx.notify();
+    }
+
+    /// Add or remove the tab's backing file path from `bookmarked_tabs`.
+    pub fn toggle_bookmark_tab(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.path.clone())
+        else {
+            return;
+        };
+        if self.is_path_bookmarked(&path) {
+            self.bookmarked_tabs.retain(|p| {
+                if cfg!(target_os = "windows") {
+                    !p.eq_ignore_ascii_case(&path)
+                } else {
+                    p != &path
+                }
+            });
+        } else {
+            self.bookmarked_tabs.push(path);
+        }
+        self.save_layout();
+        cx.notify();
+    }
+
+    pub fn open_tab_context_menu(
+        &mut self,
+        tab_id: usize,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.image_context_menu = None;
+        self.clear_fades_with_prefix("ctx-item-");
+        self.tab_context_menu = Some((tab_id, x, y));
+        self.tab_context_menu_progress = 0.0;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+                let mut done = false;
+                let alive = this
+                    .update(cx, |root, cx| {
+                        if root.tab_context_menu.is_none() {
+                            done = true;
+                            return;
+                        }
+                        let delta = 1.0 - root.tab_context_menu_progress;
+                        if delta.abs() < 0.01 {
+                            root.tab_context_menu_progress = 1.0;
+                            done = true;
+                        } else {
+                            root.tab_context_menu_progress += delta * 0.34;
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive || done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn close_tab_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.tab_context_menu.is_some() {
+            self.tab_context_menu = None;
+            self.clear_fades_with_prefix("ctx-item-");
+            cx.notify();
+        }
+    }
+
+    /// Launch a fresh Peeklet process containing only the file from tab `id`.
+    pub fn open_tab_in_new_window(&self, id: usize) {
+        let Some(path) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.path.as_deref())
+        else {
+            return;
+        };
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe)
+                .arg("--new-window")
+                .arg(path)
+                .spawn();
+        }
+    }
+
+    fn render_tab_context_menu(
+        &self,
+        root: WeakEntity<RootView>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<gpui::AnyElement> {
+        let (tab_id, raw_x, raw_y) = self.tab_context_menu?;
+        let tab = self.tabs.iter().find(|t| t.id == tab_id)?;
+        let is_pinned = tab.pinned;
+        let has_others = self.tabs.len() > 1;
+        let tab_path = tab.path.as_deref();
+        let is_bookmarked = tab_path.is_some_and(|p| self.is_path_bookmarked(p));
+        let t = *crate::theme::active(cx);
+
+        let root_menu = root.clone();
+        let root_close = root.clone();
+        let root_others = root.clone();
+        let root_pin = root.clone();
+        let root_bookmark = root.clone();
+        let root_new_win = root.clone();
+        let root_dismiss = root;
+
+        use super::context_menu::{ContextMenuEntry, ContextMenuItem};
+        let entries = vec![
+            ContextMenuEntry::Item(ContextMenuItem {
+                id: "tab-ctx-close",
+                label: "Close",
+                disabled: false,
+                hover_fade: self.fade("ctx-item-tab-ctx-close"),
+                on_click: Box::new(move |_, cx| {
+                    let _ = root_close.update(cx, |root, cx| {
+                        root.close_tab_context_menu(cx);
+                        root.close_tab(tab_id, cx);
+                    });
+                }),
+            }),
+            ContextMenuEntry::Item(ContextMenuItem {
+                id: "tab-ctx-close-others",
+                label: "Close Others",
+                disabled: !has_others,
+                hover_fade: self.fade("ctx-item-tab-ctx-close-others"),
+                on_click: Box::new(move |_, cx| {
+                    let _ = root_others.update(cx, |root, cx| {
+                        root.close_tab_context_menu(cx);
+                        root.close_other_tabs(tab_id, cx);
+                    });
+                }),
+            }),
+            ContextMenuEntry::Separator,
+            ContextMenuEntry::Item(ContextMenuItem {
+                id: "tab-ctx-pin",
+                label: if is_pinned { "Unpin Tab" } else { "Pin Tab" },
+                disabled: false,
+                hover_fade: self.fade("ctx-item-tab-ctx-pin"),
+                on_click: Box::new(move |_, cx| {
+                    let _ = root_pin.update(cx, |root, cx| {
+                        root.close_tab_context_menu(cx);
+                        root.toggle_pin_tab(tab_id, cx);
+                    });
+                }),
+            }),
+            ContextMenuEntry::Item(ContextMenuItem {
+                id: "tab-ctx-bookmark",
+                label: if is_bookmarked {
+                    "Remove Bookmark"
+                } else {
+                    "Bookmark Tab"
+                },
+                disabled: tab_path.is_none(),
+                hover_fade: self.fade("ctx-item-tab-ctx-bookmark"),
+                on_click: Box::new(move |_, cx| {
+                    let _ = root_bookmark.update(cx, |root, cx| {
+                        root.close_tab_context_menu(cx);
+                        root.toggle_bookmark_tab(tab_id, cx);
+                    });
+                }),
+            }),
+            ContextMenuEntry::Item(ContextMenuItem {
+                id: "tab-ctx-new-window",
+                label: "Open Tab in New Window",
+                disabled: tab_path.is_none(),
+                hover_fade: self.fade("ctx-item-tab-ctx-new-window"),
+                on_click: Box::new(move |_, cx| {
+                    let _ = root_new_win.update(cx, |root, cx| {
+                        root.close_tab_context_menu(cx);
+                        root.open_tab_in_new_window(tab_id);
+                    });
+                }),
+            }),
+        ];
+
+        Some(super::context_menu::render_context_menu(
+            root_menu,
+            raw_x,
+            raw_y,
+            188.0,
+            self.tab_context_menu_progress,
+            entries,
+            move |_, cx| {
+                let _ = root_dismiss.update(cx, |root, cx| {
+                    root.close_tab_context_menu(cx);
+                });
+            },
+            window,
+            &t,
+        ))
+    }
+
     pub fn open_welcome(&mut self, cx: &mut Context<Self>) {
         if let Some(i) = self.tabs.iter().position(|t| t.title == "Welcome") {
             self.active_tab = i;
         } else {
             let id = self.next_tab_id;
             self.next_tab_id += 1;
-            self.tabs.push(Tab { id, title: "Welcome".into(), path: None });
+            self.tabs.push(Tab { id, title: "Welcome".into(), path: None, pinned: false });
             self.active_tab = self.tabs.len() - 1;
         }
         self.save_layout();
@@ -1621,7 +2049,7 @@ impl RootView {
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
-        if self.undo_annotations() {
+        if self.undo_annotations() || self.undo_pdf_order() {
             cx.notify();
             return;
         }
@@ -1638,7 +2066,7 @@ impl RootView {
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
-        if self.redo_annotations() {
+        if self.redo_annotations() || self.redo_pdf_order() {
             cx.notify();
             return;
         }
@@ -1772,6 +2200,55 @@ impl RootView {
         }
     }
 
+    pub fn set_pdf_color_popup(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.pdf_color_popup_open == open {
+            return;
+        }
+        self.pdf_color_popup_open = open;
+        if self.pdf_color_popup_animating {
+            cx.notify();
+            return;
+        }
+        self.pdf_color_popup_animating = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+                let mut done = false;
+                let alive = this
+                    .update(cx, |root, cx| {
+                        let target = if root.pdf_color_popup_open { 1.0 } else { 0.0 };
+                        let delta = target - root.pdf_color_popup_progress;
+                        if delta.abs() < 0.01 {
+                            root.pdf_color_popup_progress = target;
+                            root.pdf_color_popup_animating = false;
+                            done = true;
+                        } else {
+                            root.pdf_color_popup_progress += delta * 0.34;
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive || done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn set_pdf_color_preset(&mut self, preset: PdfColorPreset, cx: &mut Context<Self>) {
+        if self.pdf_color_preset == preset {
+            return;
+        }
+        self.pdf_color_preset = preset;
+        self.store.set("pdf.color_preset", preset.as_str());
+        self.invalidate_all_pdf_palettes(cx);
+        cx.notify();
+    }
+
     pub fn set_md_font(&mut self, font: MarkdownFont, cx: &mut Context<Self>) {
         self.md_font = font;
         self.set_md_dropdown(None, cx);
@@ -1780,31 +2257,54 @@ impl RootView {
         cx.notify();
     }
 
-    /// Track toolbar button hover and fade its anchored tooltip in after a short delay.
+    /// Track toolbar / sidebar button hover with warm-group instant scrubbing.
+    ///
+    /// First hover waits ~750ms before fading in and warming the group. While warm,
+    /// hovering sibling buttons displays their tooltips immediately. Leaving a
+    /// button starts a short grace period (for crossing gaps between buttons)
+    /// before cooling down; leaving the bar or clicking a button cools immediately.
     pub fn set_toolbar_tooltip_hover(
         &mut self,
         id: Option<&'static str>,
         cx: &mut Context<Self>,
     ) {
-        if self.toolbar_tooltip_hover == id {
-            return;
-        }
-        self.toolbar_tooltip_hover = id;
-        self.toolbar_tooltip_gen = self.toolbar_tooltip_gen.wrapping_add(1);
-        let epoch = self.toolbar_tooltip_gen;
-        if self.toolbar_tooltip_visible.is_some() {
-            self.toolbar_tooltip_visible = None;
-            self.animate_toolbar_tooltip(cx);
-        }
         if let Some(target_id) = id {
+            if self.toolbar_tooltip_suppressed == Some(target_id) {
+                return;
+            }
+            if self.toolbar_tooltip_hover == Some(target_id) {
+                return;
+            }
+            self.toolbar_tooltip_suppressed = None;
+            self.toolbar_tooltip_hover = Some(target_id);
+            self.toolbar_tooltip_gen = self.toolbar_tooltip_gen.wrapping_add(1);
+            self.toolbar_tooltip_cool_gen = self.toolbar_tooltip_cool_gen.wrapping_add(1);
+            let epoch = self.toolbar_tooltip_gen;
+
+            if self.toolbar_tooltip_warm {
+                self.toolbar_tooltip_display = Some(target_id);
+                self.toolbar_tooltip_visible = Some(target_id);
+                self.toolbar_tooltip_progress = 1.0;
+                self.toolbar_tooltip_animating = false;
+                cx.notify();
+                return;
+            }
+
+            if self.toolbar_tooltip_visible.is_some() {
+                self.toolbar_tooltip_visible = None;
+                self.animate_toolbar_tooltip(cx);
+            }
+
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(Duration::from_millis(450))
+                    .timer(Duration::from_millis(750))
                     .await;
                 let _ = this.update(cx, |root, cx| {
                     if root.toolbar_tooltip_gen == epoch
                         && root.toolbar_tooltip_hover == Some(target_id)
+                        && root.toolbar_tooltip_suppressed != Some(target_id)
                     {
+                        root.toolbar_tooltip_warm = true;
                         if root.toolbar_tooltip_display != Some(target_id) {
                             root.toolbar_tooltip_display = Some(target_id);
                             root.toolbar_tooltip_progress = 0.0;
@@ -1815,6 +2315,82 @@ impl RootView {
                 });
             })
             .detach();
+        } else {
+            self.toolbar_tooltip_suppressed = None;
+            if self.toolbar_tooltip_hover.is_none() {
+                return;
+            }
+            self.toolbar_tooltip_hover = None;
+            self.toolbar_tooltip_gen = self.toolbar_tooltip_gen.wrapping_add(1);
+            if self.toolbar_tooltip_visible.is_some() {
+                self.toolbar_tooltip_visible = None;
+                self.animate_toolbar_tooltip(cx);
+            }
+            if self.toolbar_tooltip_warm {
+                self.toolbar_tooltip_cool_gen = self.toolbar_tooltip_cool_gen.wrapping_add(1);
+                let cool_epoch = self.toolbar_tooltip_cool_gen;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    let _ = this.update(cx, |root, _| {
+                        if root.toolbar_tooltip_cool_gen == cool_epoch
+                            && root.toolbar_tooltip_hover.is_none()
+                        {
+                            root.toolbar_tooltip_warm = false;
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Clear hover state for a specific button when the cursor leaves it,
+    /// without clobbering a sibling button that may have already received hover.
+    pub fn clear_toolbar_tooltip_hover(
+        &mut self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.toolbar_tooltip_suppressed == Some(id) {
+            self.toolbar_tooltip_suppressed = None;
+        }
+        if self.toolbar_tooltip_hover == Some(id) {
+            self.set_toolbar_tooltip_hover(None, cx);
+        }
+    }
+
+    /// Dismiss the tooltip when a button is clicked and suppress it for that
+    /// button until the cursor moves off and back onto it.
+    pub fn dismiss_toolbar_tooltip(
+        &mut self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.toolbar_tooltip_hover = None;
+        self.toolbar_tooltip_suppressed = Some(id);
+        self.toolbar_tooltip_warm = false;
+        self.toolbar_tooltip_gen = self.toolbar_tooltip_gen.wrapping_add(1);
+        self.toolbar_tooltip_cool_gen = self.toolbar_tooltip_cool_gen.wrapping_add(1);
+        self.toolbar_tooltip_visible = None;
+        self.toolbar_tooltip_display = None;
+        self.toolbar_tooltip_progress = 0.0;
+        self.toolbar_tooltip_animating = false;
+        cx.notify();
+    }
+
+    /// Cool down the warm tooltip group when the cursor leaves a toolbar or
+    /// sidebar bottom bar.
+    pub fn cool_toolbar_tooltip(&mut self, cx: &mut Context<Self>) {
+        self.toolbar_tooltip_warm = false;
+        self.toolbar_tooltip_hover = None;
+        self.toolbar_tooltip_suppressed = None;
+        self.toolbar_tooltip_gen = self.toolbar_tooltip_gen.wrapping_add(1);
+        self.toolbar_tooltip_cool_gen = self.toolbar_tooltip_cool_gen.wrapping_add(1);
+        if self.toolbar_tooltip_visible.is_some() {
+            self.toolbar_tooltip_visible = None;
+            self.animate_toolbar_tooltip(cx);
         }
     }
 
@@ -2075,6 +2651,20 @@ impl RootView {
         self.fades.entry(key.to_string()).or_insert(value);
     }
 
+    /// Immediately reset all fade tweens whose key starts with `prefix`.
+    /// Prevents sticky hover highlights when a menu or sidebar panel unmounts
+    /// before GPUI delivers `on_hover(false)`.
+    pub fn clear_fades_with_prefix(&mut self, prefix: &str) {
+        self.fades.retain(|k, _| !k.starts_with(prefix));
+        self.fade_pending.retain(|k, _| !k.starts_with(prefix));
+    }
+
+    pub fn clear_bookmark_hover(&mut self) {
+        self.hovered_bookmark_row = None;
+        self.hovered_bookmark_btn = None;
+        self.clear_fades_with_prefix("bookmark-");
+    }
+
     // Tweens a named fade toward the target (0 or 1). A single ticker per
     // key eases exponentially toward whatever the pending target is, so
     // rapid hover in/out never fights itself.
@@ -2247,9 +2837,13 @@ impl RootView {
             self.tab_reorder = None;
             return;
         };
+        let dragged_pinned = self.tabs[idx].pinned;
         let dragged_w = self.tab_width_of(drag.tab_id);
         let mut swapped = false;
         while idx + 1 < self.tabs.len() {
+            if self.tabs[idx + 1].pinned != dragged_pinned {
+                break;
+            }
             let neighbor_id = self.tabs[idx + 1].id;
             let neighbor_w = self.tab_width_of(neighbor_id);
             if drag.offset_x <= neighbor_w * 0.5 {
@@ -2268,6 +2862,9 @@ impl RootView {
             swapped = true;
         }
         while idx > 0 {
+            if self.tabs[idx - 1].pinned != dragged_pinned {
+                break;
+            }
             let neighbor_id = self.tabs[idx - 1].id;
             let neighbor_w = self.tab_width_of(neighbor_id);
             if drag.offset_x >= -neighbor_w * 0.5 {
@@ -2287,6 +2884,7 @@ impl RootView {
         }
         self.tab_reorder = Some(drag);
         if swapped {
+            self.save_layout();
             self.animate_tab_slides(cx);
         }
         cx.notify();
@@ -2379,10 +2977,22 @@ impl RootView {
     pub fn toggle_panel(&mut self, kind: PanelKind, cx: &mut Context<Self>) {
         match Self::dock_of(kind) {
             DockSide::Left => {
-                if self.visible_left == Some(kind) {
+                if self.visible_left.is_some() && self.left_sidebar_target >= 1.0 {
                     self.animate_left_sidebar(0.0, cx);
                 } else {
-                    self.visible_left = Some(kind);
+                    let target = self
+                        .tabs
+                        .get(self.active_tab)
+                        .and_then(|t| self.tab_sidebar_panels.get(&t.id).copied())
+                        .filter(|&p| p != PanelKind::PdfPages || self.active_is_pdf())
+                        .unwrap_or(kind);
+                    self.visible_left = Some(target);
+                    let idx = Self::sidebar_panel_index(Some(target));
+                    self.sidebar_toggle_pos = idx;
+                    self.sidebar_toggle_target = idx;
+                    if let Some(tab) = self.tabs.get(self.active_tab) {
+                        self.tab_sidebar_panels.insert(tab.id, target);
+                    }
                     self.animate_left_sidebar(1.0, cx);
                 }
             }
@@ -2395,12 +3005,65 @@ impl RootView {
         cx.notify();
     }
 
+    fn sidebar_panel_index(kind: Option<PanelKind>) -> f32 {
+        match kind {
+            Some(PanelKind::Bookmarks) => 1.0,
+            Some(PanelKind::PdfPages) => 2.0,
+            _ => 0.0,
+        }
+    }
+
+    fn animate_sidebar_toggle(&mut self, target: f32, cx: &mut Context<Self>) {
+        self.sidebar_toggle_target = target;
+        if (self.sidebar_toggle_pos - target).abs() < 0.001 {
+            self.sidebar_toggle_pos = target;
+            return;
+        }
+        if self.sidebar_toggle_animating {
+            cx.notify();
+            return;
+        }
+        self.sidebar_toggle_animating = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+                let mut done = false;
+                let alive = this
+                    .update(cx, |root, cx| {
+                        let delta = root.sidebar_toggle_target - root.sidebar_toggle_pos;
+                        if delta.abs() < 0.005 {
+                            root.sidebar_toggle_pos = root.sidebar_toggle_target;
+                            root.sidebar_toggle_animating = false;
+                            done = true;
+                        } else {
+                            root.sidebar_toggle_pos += delta * 0.28;
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive || done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Switch the sidebar to `kind` (opening the sidebar if currently closed),
     /// without collapsing it if `kind` is already active.
     pub fn select_sidebar_panel(&mut self, kind: PanelKind, cx: &mut Context<Self>) {
+        self.clear_bookmark_hover();
         match Self::dock_of(kind) {
             DockSide::Left => {
                 self.visible_left = Some(kind);
+                if let Some(tab) = self.tabs.get(self.active_tab) {
+                    self.tab_sidebar_panels.insert(tab.id, kind);
+                }
+                let target_idx = Self::sidebar_panel_index(Some(kind));
+                self.animate_sidebar_toggle(target_idx, cx);
                 if self.left_sidebar_target < 1.0 {
                     self.animate_left_sidebar(1.0, cx);
                 }
@@ -2613,23 +3276,26 @@ impl RootView {
         }
     }
 
-    pub(crate) fn pdf_page_assets(&self) -> (Vec<(Option<Arc<gpui::RenderImage>>, f32, f32)>, usize) {
+    pub(crate) fn pdf_page_assets(
+        &self,
+    ) -> (Vec<(usize, Option<Arc<gpui::RenderImage>>, f32, f32)>, usize) {
         self.tabs
             .get(self.active_tab)
             .and_then(|tab| tab.path.as_deref())
             .and_then(|path| self.pdf_docs.get(path))
             .map(|doc| {
                 let pages = doc
-                    .page_sizes
+                    .page_order
                     .iter()
-                    .enumerate()
-                    .map(|(i, &(w, h))| {
+                    .copied()
+                    .map(|src_idx| {
+                        let (w, h) = doc.page_sizes.get(src_idx).copied().unwrap_or((612.0, 792.0));
                         let img = doc
                             .thumbnails
-                            .get(i)
+                            .get(src_idx)
                             .and_then(|p| p.as_ref().map(|r| r.image.clone()))
-                            .or_else(|| doc.pages.get(&i).map(|r| r.image.clone()));
-                        (img, w, h)
+                            .or_else(|| doc.pages.get(&src_idx).map(|r| r.image.clone()));
+                        (src_idx, img, w, h)
                     })
                     .collect();
                 (pages, doc.active_page)
@@ -2779,8 +3445,14 @@ impl RootView {
         self.recent_files.truncate(12);
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        self.tabs.push(Tab { id, title, path: Some(path) });
-        self.active_tab = self.tabs.len() - 1;
+        let pinned_count = self.tabs.iter().filter(|t| t.pinned).count();
+        let insert_idx = if self.tabs.is_empty() {
+            0
+        } else {
+            (self.active_tab + 1).max(pinned_count).min(self.tabs.len())
+        };
+        self.tabs.insert(insert_idx, Tab { id, title, path: Some(path), pinned: false });
+        self.active_tab = insert_idx;
         self.image_zoom = 1.0;
         self.image_zoom_target = 1.0;
         self.image_pan = (0.0, 0.0);
@@ -2793,6 +3465,7 @@ impl RootView {
         self.saved_text_hash
             .insert(id, crate::editor::fingerprint_str(&content));
         self.scroll_offset = 0.0;
+        self.sync_sidebar_for_active_tab();
         self.save_layout();
         cx.notify();
     }
@@ -3081,6 +3754,10 @@ impl RootView {
         };
         if viewer_kind(Some(&path)) == ViewerKind::Image {
             self.save_annotated_image(&path, cx);
+            return;
+        }
+        if viewer_kind(Some(&path)) == ViewerKind::Pdf {
+            self.save_reordered_pdf(&path, cx);
             return;
         }
         if let Some(ed) = self.editors.get(&tab.id) {
@@ -4638,12 +5315,14 @@ impl Render for RootView {
                 None
             };
 
+        let pdf_can_undo = self.pdf_can_undo();
+        let pdf_can_redo = self.pdf_can_redo();
         let active_ed = active_text_tab_id.and_then(|id| {
             self.editors.entry(id).or_insert_with(EditorState::new);
             self.editors.get(&id)
         });
-        let can_undo = active_ed.is_some_and(|ed| ed.can_undo());
-        let can_redo = active_ed.is_some_and(|ed| ed.can_redo());
+        let can_undo = active_ed.is_some_and(|ed| ed.can_undo()) || pdf_can_undo;
+        let can_redo = active_ed.is_some_and(|ed| ed.can_redo()) || pdf_can_redo;
         let left_rows = match (&wrap_cache, active_ed) {
             (Some(wrap), _) => wrap.rows.len(),
             (None, Some(ed)) => ed.len_lines(),
@@ -4689,6 +5368,7 @@ impl Render for RootView {
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
                 this.drag_to(ev.position.x.as_f32(), cx);
                 this.update_tab_reorder(ev.position.x.as_f32(), cx);
+                this.update_pdf_page_reorder(ev.position.y.as_f32(), cx);
                 this.drag_md_split_to(
                     ev.position.x.as_f32(),
                     window.viewport_size().width.as_f32(),
@@ -4700,12 +5380,13 @@ impl Render for RootView {
                 let view_h = Self::viewport_h(window);
                 this.scroll_drag_to(ev.position.y.as_f32(), view_h, view_h, thumb_h, cx);
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, window, cx| {
                 this.image_crop_drag = None;
                 if let Some(sel) = &mut this.pdf_selection {
                     sel.dragging = false;
                 }
                 this.end_tab_reorder(cx);
+                this.end_pdf_page_reorder(window, cx);
                 this.end_drag(cx);
             }))
             .on_mouse_up(MouseButton::Right, cx.listener(|this, _, _, cx| {
@@ -4730,6 +5411,7 @@ impl Render for RootView {
                         this.close_menu(cx);
                         this.set_ink_popup(None, cx);
                         this.set_md_dropdown(None, cx);
+                        this.set_pdf_color_popup(false, cx);
                     }))
                     .child(
                         div()
@@ -4766,8 +5448,10 @@ impl Render for RootView {
                         })
                         .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
                             this.drag_to(ev.position.x.as_f32(), cx);
+                            this.update_pdf_page_reorder(ev.position.y.as_f32(), cx);
                         }))
-                        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                            this.end_pdf_page_reorder(window, cx);
                             this.end_drag(cx);
                         }))
                         .child(dock),
@@ -4817,6 +5501,9 @@ impl Render for RootView {
             })
             .when_some(self.render_image_context_menu(root.clone(), window, cx), |d, menu| {
                 d.child(deferred(menu).with_priority(5))
+            })
+            .when_some(self.render_tab_context_menu(root.clone(), window, cx), |d, menu| {
+                d.child(deferred(menu).with_priority(1050))
             })
             .when(self.close_confirm.is_some(), |d| {
                 let shell = root.clone();

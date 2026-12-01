@@ -10,7 +10,7 @@ use gpui::{
 use super::chrome::TOP_BAR_HEIGHT;
 use super::menu::{Menu, MenuItem, default_menus};
 use super::root::RootView;
-use crate::theme::{Theme, WEIGHT_MEDIUM, lerp_rgb};
+use crate::theme::{Theme, WEIGHT_MEDIUM, with_alpha};
 
 pub const MENU_LEFT: f32 = 92.0;
 pub const PANEL_WIDTH: f32 = 200.0;
@@ -97,7 +97,7 @@ impl AppMenu {
             .map(|s| s.read(cx).fade(&format!("menu-entry-{index}")))
             .unwrap_or(0.0);
         let k = hov.max(if is_active { 1.0 } else { 0.0 });
-        let bg = lerp_rgb(t.bg_canvas, t.bg_hover, k);
+        let bg = with_alpha(t.bg_hover, k);
 
         div()
             .id(SharedString::from(format!("app-menu-entry-{index}")))
@@ -247,7 +247,7 @@ fn render_item(
                 .upgrade()
                 .map(|s| s.read(cx).fade(&format!("submenu-{index}")))
                 .unwrap_or(0.0);
-            let bg = lerp_rgb(t.bg_canvas, t.bg_hover, k);
+            let bg = with_alpha(t.bg_hover, k);
 
             div()
                 .id(SharedString::from(format!("submenu-item-{index}")))

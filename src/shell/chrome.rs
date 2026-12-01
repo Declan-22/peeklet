@@ -11,10 +11,11 @@ use gpui::{
 
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::ink;
-use super::panels::{ICON_FILES, ICON_PDF, PanelKind};
+use super::media_io::PdfColorPreset;
+use super::panels::{ICON_BOOKMARKS, ICON_FILES, ICON_PDF, PanelKind};
 use super::root::{INK_PALETTE, INK_SIZE_MIN, MarkdownViewMode, RootView, Tab};
 use super::tooltip::render_anchored_tooltip;
-use crate::theme::WEIGHT_MEDIUM;
+use crate::theme::{WEIGHT_MEDIUM, lerp_rgb, with_alpha};
 
 pub const TOP_BAR_HEIGHT: f32 = 36.0;
 pub const BOTTOM_BAR_HEIGHT: f32 = 30.0;
@@ -67,6 +68,14 @@ const TAB_CLOSE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width=
 	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="m18 6l-6 6m0 0l-6 6m6-6l6 6m-6-6L6 6" />
 </svg>
 "#;
+
+const TAB_PIN_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="0.96em" height="1em" viewBox="0 0 24 25">
+	<path d="M0 0h24v25H0z" fill="none" />
+	<path fill="currentColor" d="M11 21.715v-3.858a1 1 0 1 1 2 0v3.858l-.005.101a1 1 0 0 1-1.99 0z" />
+	<path fill="currentColor" d="m15.713 7.47l.437-1.53a1.746 1.746 0 0 0-1.679-2.226H10.23A2.32 2.32 0 0 0 7.955 6.49Q8 6.715 8 6.945v3.879c0 .899-.315 1.77-.89 2.46l-.874 1.048a1.758 1.758 0 0 0 1.35 2.883h8.972a1.307 1.307 0 0 0 1.087-2.032l-.98-1.471a4.9 4.9 0 0 1-.797-2.187l-.283-2.541a3.9 3.9 0 0 1 .127-1.513Z" />
+	<path fill="currentColor" d="M7.182 11.357v-3.85c0-.335-.118-.71-.335-1.168a5.5 5.5 0 0 1-.31-.804c-.265-.899.08-1.68.663-2.168c.536-.449 1.255-.653 1.924-.653h3.513l.101.005a1 1 0 0 1 0 1.99l-.101.005H9.124c-.303 0-.537.099-.64.186a.2.2 0 0 0-.037.036q0 .01.007.034c.05.17.12.344.198.51c.262.55.53 1.247.53 2.027v3.85c0 1.03-.442 1.971-1.109 2.667a13 13 0 0 0-1.169 1.39c-.114.16-.133.27-.135.322a.25.25 0 0 0 .052.159c.089.126.352.32.83.32h4.986l.101.004a1 1 0 0 1 0 1.99l-.101.005H7.65c-.986 0-1.929-.402-2.467-1.17c-.58-.826-.556-1.887.094-2.795c.356-.495.8-1.035 1.352-1.61c.358-.373.552-.833.552-1.282Z" />
+	<path fill="currentColor" d="M16.818 11.357v-3.85c0-.335.117-.71.335-1.168c.116-.242.226-.515.31-.804c.265-.899-.08-1.68-.663-2.168c-.536-.449-1.255-.653-1.924-.653h-3.513l-.101.005a1 1 0 0 0 0 1.99l.101.005h3.513c.303 0 .537.099.64.186q.028.024.037.036q0 .01-.007.034c-.05.17-.12.344-.198.51c-.262.55-.53 1.247-.53 2.027v3.85c0 1.03.442 1.971 1.109 2.667c.49.511.873.978 1.169 1.39c.114.16.133.27.134.322a.25.25 0 0 1-.051.159c-.089.126-.352.32-.83.32h-4.986l-.101.004a1 1 0 0 0 0 1.99l.101.005h4.986c.986 0 1.929-.402 2.467-1.17c.58-.826.556-1.887-.094-2.795a15 15 0 0 0-1.352-1.61c-.358-.373-.552-.833-.552-1.282" />
+</svg>"#;
 
 const TAB_MAX_WIDTH: f32 = 220.0;
 
@@ -786,6 +795,9 @@ impl gpui::RenderOnce for TabBar {
             total_tabs_w,
             tab_widths,
             tab_viewport_width,
+            hovered_pin_tab,
+            tooltip_display,
+            tooltip_progress,
         ) = self
             .root
             .upgrade()
@@ -799,6 +811,9 @@ impl gpui::RenderOnce for TabBar {
                     s.total_tabs_width(),
                     s.tab_widths.clone(),
                     s.tab_viewport_width.clone(),
+                    s.hovered_pin_tab,
+                    s.toolbar_tooltip_display,
+                    s.toolbar_tooltip_progress,
                 )
             })
             .unwrap_or_else(|| {
@@ -810,6 +825,9 @@ impl gpui::RenderOnce for TabBar {
                     0.0,
                     Rc::new(std::cell::RefCell::new(std::collections::HashMap::new())),
                     Rc::new(std::cell::Cell::new(0.0)),
+                    None,
+                    None,
+                    0.0,
                 )
             });
         // Available width for the scrollable tab strip (measured from the
@@ -937,9 +955,12 @@ impl gpui::RenderOnce for TabBar {
                             .px(px(8.))
                             .children(self.tabs.iter().enumerate().map(|(i, tab)| {
                                 let root = self.root.clone();
+                                let root_right_click = self.root.clone();
                                 let tab_id = tab.id;
+                                let is_pinned = tab.pinned;
                                 let is_active = i == self.active;
-                                let is_hovered = self.hovered == Some(tab_id);
+                                let is_hovered =
+                                    tab_reorder.is_none() && self.hovered == Some(tab_id);
                                 let is_dirty = self.dirty.contains(&tab_id);
                                 let is_dragging = tab_reorder
                                     .is_some_and(|d| d.active && d.tab_id == tab_id);
@@ -1022,7 +1043,19 @@ impl gpui::RenderOnce for TabBar {
                                     })
                                     .on_mouse_down(MouseButton::Left, move |ev: &gpui::MouseDownEvent, _, cx| {
                                         let _ = root.update(cx, |root, cx| {
+                                            root.close_tab_context_menu(cx);
                                             root.begin_tab_reorder(tab_id, ev.position.x.as_f32(), cx);
+                                        });
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_down(MouseButton::Right, move |ev: &gpui::MouseDownEvent, _, cx| {
+                                        let _ = root_right_click.update(cx, |root, cx| {
+                                            root.open_tab_context_menu(
+                                                tab_id,
+                                                ev.position.x.as_f32(),
+                                                ev.position.y.as_f32(),
+                                                cx,
+                                            );
                                         });
                                         cx.stop_propagation();
                                     })
@@ -1069,10 +1102,11 @@ impl gpui::RenderOnce for TabBar {
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .pl(px(FOLDER_PADDING_X))
+                                            .pl(px(if is_pinned { 8.0 } else { FOLDER_PADDING_X }))
                                             // Keep the title clear of the close control and
                                             // give both sides enough breathing room.
                                             .pr(px(28.))
+                                            .when(is_pinned, |el| el.gap(px(4.)))
                                             .on_hover({
                                                 let root = self.root.clone();
                                                 move |hovered, _, cx| {
@@ -1084,6 +1118,98 @@ impl gpui::RenderOnce for TabBar {
                                                         }
                                                     });
                                                 }
+                                            })
+                                            .when(is_pinned, |el| {
+                                                let root_pin_hover = self.root.clone();
+                                                let root_pin_click = self.root.clone();
+                                                let pin_hovered = hovered_pin_tab == Some(tab_id);
+                                                let pin_fade_key = format!("tab-pin-{tab_id}");
+                                                let pin_fade = self
+                                                    .root
+                                                    .upgrade()
+                                                    .map(|r| r.read(cx).fade(&pin_fade_key))
+                                                    .unwrap_or(0.0);
+                                                let pin_hover_bg = if is_active {
+                                                    t.bg_hover
+                                                } else {
+                                                    t.bg_active
+                                                };
+                                                let pin_btn = div()
+                                                    .id(format!("tab-pin-{tab_id}"))
+                                                    .w(px(16.))
+                                                    .min_w(px(16.))
+                                                    .h(px(16.))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(4.))
+                                                    .cursor_pointer()
+                                                    .bg(rgba(with_alpha(pin_hover_bg, pin_fade)))
+                                                    .on_hover(move |hovered, _, cx| {
+                                                        let _ = root_pin_hover.update(cx, |root, cx| {
+                                                            root.animate_fade(
+                                                                &pin_fade_key,
+                                                                if *hovered { 1.0 } else { 0.0 },
+                                                                cx,
+                                                            );
+                                                            if *hovered {
+                                                                root.hovered_pin_tab = Some(tab_id);
+                                                                root.set_toolbar_tooltip_hover(
+                                                                    Some("tab-unpin"),
+                                                                    cx,
+                                                                );
+                                                            } else {
+                                                                if root.hovered_pin_tab == Some(tab_id) {
+                                                                    root.hovered_pin_tab = None;
+                                                                }
+                                                                root.clear_toolbar_tooltip_hover(
+                                                                    "tab-unpin",
+                                                                    cx,
+                                                                );
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                        let _ = root_pin_click.update(cx, |root, cx| {
+                                                            root.dismiss_toolbar_tooltip(
+                                                                "tab-unpin",
+                                                                cx,
+                                                            );
+                                                            root.toggle_pin_tab(tab_id, cx);
+                                                        });
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .child(
+                                                        svg()
+                                                            .data(TAB_PIN_ICON)
+                                                            .w(px(12.))
+                                                            .h(px(12.))
+                                                            .text_color(rgba(lerp_rgb(
+                                                                t.text_faint,
+                                                                t.text_secondary,
+                                                                pin_fade,
+                                                            ))),
+                                                    );
+                                                let mut pin_wrap = div()
+                                                    .relative()
+                                                    .flex_shrink_0()
+                                                    .child(pin_btn);
+                                                if pin_hovered
+                                                    && tooltip_display == Some("tab-unpin")
+                                                    && tooltip_progress > 0.005
+                                                {
+                                                    pin_wrap = pin_wrap.child(
+                                                        render_anchored_tooltip(
+                                                            "Unpin Tab",
+                                                            None,
+                                                            tooltip_progress,
+                                                            &t,
+                                                        ),
+                                                    );
+                                                }
+                                                el.child(pin_wrap)
                                             })
                                             .child(
                                                 div()
@@ -1148,7 +1274,7 @@ impl gpui::RenderOnce for TabBar {
                                                                 t.text_secondary
                                                             }))
                                                             .when(close_hovered, |button| {
-                                                                button.bg(rgba(t.bg_sunken))
+                                                                button.bg(rgba(t.bg_hover))
                                                             })
                                                             .on_hover({
                                                                 let root = root.clone();
@@ -1508,6 +1634,16 @@ const TOOLBAR_ICON_MD_CODE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" 
 	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="m17 8l1.84 1.85c.773.778 1.16 1.167 1.16 1.65s-.387.872-1.16 1.65L17 15M7 8L5.16 9.85C4.387 10.628 4 11.017 4 11.5s.387.872 1.16 1.65L7 15m7.5-11l-5 16" />
 </svg>"#;
 
+const TOOLBAR_ICON_PDF_COLORS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none">
+		<path fill="currentColor" d="M17.2 8.4c0 2.8-2.28 4.55-5.1 4.55c-2.46-1.27-5.08-1.74-5.08-4.56a5.09 5.09 0 1 1 10.17 0" opacity=".2" />
+		<path fill="currentColor" d="M21.44 15.91a5.1 5.1 0 0 1-5.1 5.09c-2.8 0-4.16-1.9-4.16-4.7c0-2.82 1.73-4.1 4.17-5.48a5.1 5.1 0 0 1 5.09 5.1" opacity=".2" />
+		<circle cx="7.65" cy="15.91" r="5.09" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" />
+		<path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M16.35 10.82a5.09 5.09 0 1 1-4.2 7.97M7.2 10.5a5.08 5.08 0 1 1 4.98 2.88" />
+	</g>
+</svg>"#;
+
 #[derive(IntoElement)]
 pub struct Toolbar {
     pub root: WeakEntity<RootView>,
@@ -1520,6 +1656,18 @@ impl gpui::RenderOnce for Toolbar {
         let is_image = root_upgrade.as_ref().map(|r| r.read(cx).active_is_image()).unwrap_or(false);
         let is_markdown = root_upgrade.as_ref().map(|r| r.read(cx).active_is_markdown()).unwrap_or(false);
         let is_svg = root_upgrade.as_ref().map(|r| r.read(cx).active_is_svg()).unwrap_or(false);
+        let is_pdf = root_upgrade.as_ref().map(|r| r.read(cx).active_is_pdf()).unwrap_or(false);
+        let (pdf_color_preset, pdf_color_open, pdf_color_progress) = root_upgrade
+            .as_ref()
+            .map(|r| {
+                let s = r.read(cx);
+                (
+                    s.pdf_color_preset,
+                    s.pdf_color_popup_open,
+                    s.pdf_color_popup_progress,
+                )
+            })
+            .unwrap_or((PdfColorPreset::Default, false, 0.0));
         let svg_split = root_upgrade.as_ref().map(|r| r.read(cx).svg_split_view).unwrap_or(true);
         let md_mode = root_upgrade
             .as_ref()
@@ -1547,10 +1695,9 @@ impl gpui::RenderOnce for Toolbar {
             .unwrap_or((None, 0.0));
         let show_tooltip = |id: &'static str,
                             label: &'static str,
-                            shortcut: Option<&'static str>,
-                            anchor_w: f32| {
+                            shortcut: Option<&'static str>| {
             (tooltip_display == Some(id) && tooltip_progress > 0.005)
-                .then(|| render_anchored_tooltip(label, shortcut, anchor_w, tooltip_progress, &t))
+                .then(|| render_anchored_tooltip(label, shortcut, tooltip_progress, &t))
         };
 
         let root = self.root.clone();
@@ -1577,17 +1724,16 @@ impl gpui::RenderOnce for Toolbar {
                 .hover(|s| s.bg(rgba(t.bg_hover)))
                 .on_hover(move |hovered, _, cx| {
                     let _ = root_hover.update(cx, |root, cx| {
-                        let next = if *hovered && root.image_toolbar_tool != index {
-                            Some(id)
+                        if *hovered && root.ink_popup != Some(index as u8) {
+                            root.set_toolbar_tooltip_hover(Some(id), cx);
                         } else {
-                            None
-                        };
-                        root.set_toolbar_tooltip_hover(next, cx);
+                            root.clear_toolbar_tooltip_hover(id, cx);
+                        }
                     });
                 })
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let _ = root.update(cx, |root, cx| {
-                        root.set_toolbar_tooltip_hover(None, cx);
+                        root.dismiss_toolbar_tooltip(id, cx);
                         // Clicking the tool that is already active opens its
                         // colour and size settings.
                         if index == 5 {
@@ -1660,14 +1806,15 @@ impl gpui::RenderOnce for Toolbar {
                         )
                 });
             let mut wrap = div().relative().child(btn);
-            if !is_active {
-                if let Some(tip) = show_tooltip(id, label, shortcut, 28.0) {
+            if ink_popup_display != Some(index as u8) {
+                if let Some(tip) = show_tooltip(id, label, shortcut) {
                     wrap = wrap.child(tip);
                 }
             }
             wrap
         };
 
+        let root_bar_hover = self.root.clone();
         let mut bar = div()
             .id("toolbar")
             .relative()
@@ -1684,7 +1831,14 @@ impl gpui::RenderOnce for Toolbar {
             .px(px(8.))
             .bg(rgba(t.bg_canvas))
             .border_b_1()
-            .border_color(rgba(t.border_subtle));
+            .border_color(rgba(t.border_subtle))
+            .on_hover(move |hovered, _, cx| {
+                if !*hovered {
+                    let _ = root_bar_hover.update(cx, |root, cx| {
+                        root.cool_toolbar_tooltip(cx);
+                    });
+                }
+            });
 
         if is_image {
             // Cursor (0)
@@ -1762,17 +1916,16 @@ impl gpui::RenderOnce for Toolbar {
                     .hover(|s| s.bg(rgba(t.bg_hover)))
                     .on_hover(move |hovered, _, cx| {
                         let _ = root_shape_hover.update(cx, |root, cx| {
-                            let next = if *hovered && root.image_toolbar_tool != 4 {
-                                Some("toolbar-tool-shapes")
+                            if *hovered && !root.image_shapes_dropdown_open {
+                                root.set_toolbar_tooltip_hover(Some("toolbar-tool-shapes"), cx);
                             } else {
-                                None
-                            };
-                            root.set_toolbar_tooltip_hover(next, cx);
+                                root.clear_toolbar_tooltip_hover("toolbar-tool-shapes", cx);
+                            }
                         });
                     })
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = root_for_shape.update(cx, |root, cx| {
-                            root.set_toolbar_tooltip_hover(None, cx);
+                            root.dismiss_toolbar_tooltip("toolbar-tool-shapes", cx);
                             root.image_toolbar_tool = 4;
                             root.image_shapes_dropdown_open = !root.image_shapes_dropdown_open;
                             cx.notify();
@@ -1787,9 +1940,8 @@ impl gpui::RenderOnce for Toolbar {
                             .text_color(rgba(if shapes_active { t.text_primary } else { t.text_secondary })),
                     );
                 let mut shapes_wrap = div().relative().child(shape_btn);
-                if !shapes_active {
-                    if let Some(tip) = show_tooltip("toolbar-tool-shapes", "Shapes", Some("5"), 28.0)
-                    {
+                if !shapes_open {
+                    if let Some(tip) = show_tooltip("toolbar-tool-shapes", "Shapes", Some("5")) {
                         shapes_wrap = shapes_wrap.child(tip);
                     }
                 }
@@ -1996,17 +2148,16 @@ impl gpui::RenderOnce for Toolbar {
                     .hover(|s| s.bg(rgba(t.bg_hover)))
                     .on_hover(move |hovered, _, cx| {
                         let _ = root_font_hover.update(cx, |root, cx| {
-                            let next = if *hovered && root.md_dropdown != Some(0) {
-                                Some("toolbar-md-font")
+                            if *hovered && root.md_dropdown != Some(0) {
+                                root.set_toolbar_tooltip_hover(Some("toolbar-md-font"), cx);
                             } else {
-                                None
-                            };
-                            root.set_toolbar_tooltip_hover(next, cx);
+                                root.clear_toolbar_tooltip_hover("toolbar-md-font", cx);
+                            }
                         });
                     })
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = root_font.update(cx, |root, cx| {
-                            root.set_toolbar_tooltip_hover(None, cx);
+                            root.dismiss_toolbar_tooltip("toolbar-md-font", cx);
                             let next = if root.md_dropdown == Some(0) {
                                 None
                             } else {
@@ -2037,7 +2188,7 @@ impl gpui::RenderOnce for Toolbar {
                     ),
             );
             if !md_font_open {
-                if let Some(tip) = show_tooltip("toolbar-md-font", "Font", None, 68.0) {
+                if let Some(tip) = show_tooltip("toolbar-md-font", "Font", None) {
                     font_wrap = font_wrap.child(tip);
                 }
             }
@@ -2157,17 +2308,16 @@ impl gpui::RenderOnce for Toolbar {
                     .hover(|s| s.bg(rgba(t.bg_hover)))
                     .on_hover(move |hovered, _, cx| {
                         let _ = root_heading_hover.update(cx, |root, cx| {
-                            let next = if *hovered && root.md_dropdown != Some(1) {
-                                Some("toolbar-md-heading")
+                            if *hovered && root.md_dropdown != Some(1) {
+                                root.set_toolbar_tooltip_hover(Some("toolbar-md-heading"), cx);
                             } else {
-                                None
-                            };
-                            root.set_toolbar_tooltip_hover(next, cx);
+                                root.clear_toolbar_tooltip_hover("toolbar-md-heading", cx);
+                            }
                         });
                     })
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = root_heading.update(cx, |root, cx| {
-                            root.set_toolbar_tooltip_hover(None, cx);
+                            root.dismiss_toolbar_tooltip("toolbar-md-heading", cx);
                             let next = if root.md_dropdown == Some(1) {
                                 None
                             } else {
@@ -2187,7 +2337,7 @@ impl gpui::RenderOnce for Toolbar {
                     ),
             );
             if !md_heading_open {
-                if let Some(tip) = show_tooltip("toolbar-md-heading", "Text Style", None, 56.0) {
+                if let Some(tip) = show_tooltip("toolbar-md-heading", "Text Style", None) {
                     heading_wrap = heading_wrap.child(tip);
                 }
             }
@@ -2280,12 +2430,16 @@ impl gpui::RenderOnce for Toolbar {
                     .hover(|s| s.bg(rgba(t.bg_hover)))
                     .on_hover(move |hovered, _, cx| {
                         let _ = root_hover.update(cx, |root, cx| {
-                            root.set_toolbar_tooltip_hover(if *hovered { Some(id) } else { None }, cx);
+                            if *hovered {
+                                root.set_toolbar_tooltip_hover(Some(id), cx);
+                            } else {
+                                root.clear_toolbar_tooltip_hover(id, cx);
+                            }
                         });
                     })
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = root_click.update(cx, |root, cx| {
-                            root.set_toolbar_tooltip_hover(None, cx);
+                            root.dismiss_toolbar_tooltip(id, cx);
                             action(root, cx);
                         });
                         cx.stop_propagation();
@@ -2298,7 +2452,7 @@ impl gpui::RenderOnce for Toolbar {
                             .text_color(rgba(t.text_secondary)),
                     );
                 let mut wrap = div().relative().child(btn);
-                if let Some(tip) = show_tooltip(id, label, shortcut, 28.0) {
+                if let Some(tip) = show_tooltip(id, label, shortcut) {
                     wrap = wrap.child(tip);
                 }
                 wrap
@@ -2405,17 +2559,16 @@ impl gpui::RenderOnce for Toolbar {
                     .when(!is_active, |d| d.hover(|s| s.bg(rgba(t.bg_hover))))
                     .on_hover(move |hovered, _, cx| {
                         let _ = root_hover.update(cx, |root, cx| {
-                            let next = if *hovered && root.markdown_mode != mode {
-                                Some(id)
+                            if *hovered {
+                                root.set_toolbar_tooltip_hover(Some(id), cx);
                             } else {
-                                None
-                            };
-                            root.set_toolbar_tooltip_hover(next, cx);
+                                root.clear_toolbar_tooltip_hover(id, cx);
+                            }
                         });
                     })
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = root_click.update(cx, |root, cx| {
-                            root.set_toolbar_tooltip_hover(None, cx);
+                            root.dismiss_toolbar_tooltip(id, cx);
                             root.toggle_markdown_mode(mode, cx);
                         });
                         cx.stop_propagation();
@@ -2428,10 +2581,8 @@ impl gpui::RenderOnce for Toolbar {
                             .text_color(rgba(if is_active { t.accent } else { t.text_secondary })),
                     );
                 let mut wrap = div().relative().child(btn);
-                if !is_active {
-                    if let Some(tip) = show_tooltip(id, label, None, 28.0) {
-                        wrap = wrap.child(tip);
-                    }
+                if let Some(tip) = show_tooltip(id, label, None) {
+                    wrap = wrap.child(tip);
                 }
                 wrap
             };
@@ -2465,17 +2616,16 @@ impl gpui::RenderOnce for Toolbar {
                 .when(!svg_split, |d| d.hover(|s| s.bg(rgba(t.bg_hover))))
                 .on_hover(move |hovered, _, cx| {
                     let _ = root_hover.update(cx, |root, cx| {
-                        let next = if *hovered && !root.svg_split_view {
-                            Some("toolbar-svg-split")
+                        if *hovered {
+                            root.set_toolbar_tooltip_hover(Some("toolbar-svg-split"), cx);
                         } else {
-                            None
-                        };
-                        root.set_toolbar_tooltip_hover(next, cx);
+                            root.clear_toolbar_tooltip_hover("toolbar-svg-split", cx);
+                        }
                     });
                 })
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let _ = root_click.update(cx, |root, cx| {
-                        root.set_toolbar_tooltip_hover(None, cx);
+                        root.dismiss_toolbar_tooltip("toolbar-svg-split", cx);
                         root.toggle_svg_split_view(cx);
                     });
                     cx.stop_propagation();
@@ -2492,10 +2642,8 @@ impl gpui::RenderOnce for Toolbar {
                         })),
                 );
             let mut svg_wrap = div().relative().child(svg_btn);
-            if !svg_split {
-                if let Some(tip) = show_tooltip("toolbar-svg-split", "Split View", None, 28.0) {
-                    svg_wrap = svg_wrap.child(tip);
-                }
+            if let Some(tip) = show_tooltip("toolbar-svg-split", "Split View", None) {
+                svg_wrap = svg_wrap.child(tip);
             }
             bar = bar.child(
                 div()
@@ -2508,6 +2656,81 @@ impl gpui::RenderOnce for Toolbar {
                     .items_center()
                     .gap(px(4.))
                     .child(svg_wrap),
+            );
+        } else if is_pdf {
+            let root_click = root.clone();
+            let root_hover = root.clone();
+            let is_active = pdf_color_open || pdf_color_preset != PdfColorPreset::Default;
+            let pdf_btn = div()
+                .id("toolbar-pdf-colors")
+                .w(px(28.))
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.))
+                .cursor_pointer()
+                .bg(rgba(if is_active {
+                    t.accent_subtle
+                } else {
+                    t.bg_canvas
+                }))
+                .when(!is_active, |d| d.hover(|s| s.bg(rgba(t.bg_hover))))
+                .on_hover(move |hovered, _, cx| {
+                    let _ = root_hover.update(cx, |root, cx| {
+                        if *hovered && !root.pdf_color_popup_open {
+                            root.set_toolbar_tooltip_hover(Some("toolbar-pdf-colors"), cx);
+                        } else {
+                            root.clear_toolbar_tooltip_hover("toolbar-pdf-colors", cx);
+                        }
+                    });
+                })
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let _ = root_click.update(cx, |root, cx| {
+                        root.dismiss_toolbar_tooltip("toolbar-pdf-colors", cx);
+                        let next = !root.pdf_color_popup_open;
+                        root.set_pdf_color_popup(next, cx);
+                    });
+                    cx.stop_propagation();
+                })
+                .child(
+                    svg()
+                        .data(TOOLBAR_ICON_PDF_COLORS)
+                        .w(px(18.))
+                        .h(px(18.))
+                        .text_color(rgba(if is_active {
+                            t.accent
+                        } else {
+                            t.text_secondary
+                        })),
+                );
+            let mut pdf_wrap = div().relative().child(pdf_btn);
+            if !pdf_color_open {
+                if let Some(tip) = show_tooltip("toolbar-pdf-colors", "PDF Colors", None) {
+                    pdf_wrap = pdf_wrap.child(tip);
+                }
+            }
+            if pdf_color_progress > 0.005 {
+                let is_dark = crate::theme::mode(cx) == crate::theme::ThemeMode::Dark;
+                pdf_wrap = pdf_wrap.child(pdf_colors_popup(
+                    &t,
+                    is_dark,
+                    root.clone(),
+                    pdf_color_preset,
+                    pdf_color_progress,
+                ));
+            }
+            bar = bar.child(
+                div()
+                    .absolute()
+                    .right(px(8.))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(pdf_wrap),
             );
         }
 
@@ -2909,6 +3132,93 @@ fn ink_settings_popup(
     .with_priority(1000)
 }
 
+/// Square 3×3 color chip popover for PDF theme/color recoloring, styled to
+/// match `ink_settings_popup`.
+fn pdf_colors_popup(
+    t: &crate::theme::Theme,
+    is_dark: bool,
+    root: WeakEntity<RootView>,
+    active_preset: PdfColorPreset,
+    progress: f32,
+) -> impl IntoElement {
+    let swatch = |root: WeakEntity<RootView>, preset: PdfColorPreset, selected: bool| {
+        let chip_border = chip_border_color(preset.chip_rgb(), is_dark);
+        let inner = if preset == PdfColorPreset::Theme {
+            // Split chip: half Light mode bg_canvas, half Dark mode bg_canvas.
+            div()
+                .w(px(INK_CHIP_INNER))
+                .h(px(INK_CHIP_INNER))
+                .rounded(px(5.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgba(t.border_strong))
+                .flex()
+                .flex_row()
+                .child(div().w_1_2().h_full().bg(rgba(0xf9f8f6ff)))
+                .child(div().w_1_2().h_full().bg(rgba(0x1c1c19ff)))
+        } else {
+            div()
+                .w(px(INK_CHIP_INNER))
+                .h(px(INK_CHIP_INNER))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgba(chip_border))
+                .bg(rgba((preset.chip_rgb() << 8) | 0xff))
+        };
+
+        div()
+            .id(format!("pdf-color-chip-{}", preset.as_str()))
+            .w(px(INK_CHIP_OUTER))
+            .h(px(INK_CHIP_OUTER))
+            .p(px(1.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgba(if selected {
+                t.text_secondary
+            } else {
+                0x00000000
+            }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_ev, _window, cx| {
+                let _ = root.update(cx, |root, cx| {
+                    root.set_pdf_color_preset(preset, cx);
+                });
+                cx.stop_propagation();
+            })
+            .child(inner)
+    };
+
+    let mut grid = div().flex().flex_col().gap(px(INK_CHIP_GAP));
+    for row in PdfColorPreset::ALL.chunks(3) {
+        let mut line = div().flex().flex_row().gap(px(INK_CHIP_GAP));
+        for &preset in row {
+            line = line.child(swatch(root.clone(), preset, preset == active_preset));
+        }
+        grid = grid.child(line);
+    }
+
+    deferred(
+        div()
+            .absolute()
+            .top(px(30.))
+            .right(px(0.))
+            .opacity(progress)
+            .occlude()
+            .p(px(INK_POPUP_PADDING))
+            .bg(rgba(t.bg_canvas))
+            .border_1()
+            .border_color(rgba(t.border_color))
+            .rounded(px(12.))
+            .shadow(vec![t.shadow_lg()])
+            .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
+            .child(grid),
+    )
+    .with_priority(1000)
+}
+
 // ---------- Bottom bar ----------// ---------- Bottom bar ----------// ---------- Bottom bar ----------// ---------- Bottom bar ----------
 
 #[derive(IntoElement)]
@@ -2929,7 +3239,7 @@ impl gpui::RenderOnce for BottomBar {
             .flex_row()
             .items_center()
             .px(px(6.))
-            .bg(rgba(t.bg_sunken))
+            .bg(rgba(t.bg_canvas))
             .border_t_1()
             .border_color(rgba(t.border_subtle))
             .children(self.root.upgrade().and_then(|root| {
@@ -2971,56 +3281,149 @@ pub struct SidebarBottomBar {
 impl gpui::RenderOnce for SidebarBottomBar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
         let t = *crate::theme::active(cx);
-        let (files_active, pdf_active, is_pdf) = self
+        let (
+            files_active,
+            bookmarks_active,
+            pdf_active,
+            is_pdf,
+            toggle_pos,
+            tooltip_display,
+            tooltip_progress,
+        ) = self
             .root
             .upgrade()
             .map(|r| {
                 let s = r.read(cx);
                 (
                     s.panel_visible(PanelKind::Files),
+                    s.panel_visible(PanelKind::Bookmarks),
                     s.panel_visible(PanelKind::PdfPages),
                     s.active_is_pdf(),
+                    s.sidebar_toggle_pos,
+                    s.toolbar_tooltip_display,
+                    s.toolbar_tooltip_progress,
                 )
             })
-            .unwrap_or((false, false, false));
+            .unwrap_or((false, false, false, false, 0.0, None, 0.0));
+
+        const TRACK_PAD: f32 = 1.0;
+        const BTN_SIZE: f32 = 21.0;
+        const BTN_GAP: f32 = 2.0;
+        const STEP: f32 = BTN_SIZE + BTN_GAP;
+        let max_idx = if is_pdf { 2.0 } else { 1.0 };
+        let slide_pos = toggle_pos.clamp(0.0, max_idx);
+        let has_active = files_active || bookmarks_active || (is_pdf && pdf_active);
 
         let panel_btn = |id: &'static str,
+                         label: &'static str,
                          icon: &'static [u8],
+                         icon_size: f32,
                          active: bool,
                          kind: PanelKind| {
-            let root = self.root.clone();
-            div()
+            let root_click = self.root.clone();
+            let root_hover = self.root.clone();
+            let fade_key = format!("sidebar-btn-{id}");
+            let hov = self
+                .root
+                .upgrade()
+                .map(|r| r.read(cx).fade(&fade_key))
+                .unwrap_or(0.0);
+            let icon_color = if active {
+                t.text_primary
+            } else {
+                lerp_rgb(t.text_faint, t.text_secondary, hov)
+            };
+            let btn = div()
                 .id(id)
-                .w(px(19.))
-                .h(px(19.))
+                .w(px(BTN_SIZE))
+                .h(px(BTN_SIZE))
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded(px(5.))
                 .cursor_pointer()
-                .bg(rgba(if active {
-                    t.accent_subtle
-                } else {
-                    0x00000000
-                }))
-                .when(!active, |btn| btn.hover(|s| s.bg(rgba(t.bg_hover))))
+                .on_hover(move |hovered, _, cx| {
+                    let _ = root_hover.update(cx, |root, cx| {
+                        root.animate_fade(&fade_key, if *hovered { 1.0 } else { 0.0 }, cx);
+                        if *hovered {
+                            root.set_toolbar_tooltip_hover(Some(id), cx);
+                        } else {
+                            root.clear_toolbar_tooltip_hover(id, cx);
+                        }
+                    });
+                })
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    let _ = root.update(cx, |root, cx| root.select_sidebar_panel(kind, cx));
+                    let _ = root_click.update(cx, |root, cx| {
+                        root.dismiss_toolbar_tooltip(id, cx);
+                        root.select_sidebar_panel(kind, cx);
+                    });
                     cx.stop_propagation();
                 })
                 .child(
                     svg()
                         .data(icon)
-                        .w(px(18.))
-                        .h(px(18.))
-                        .text_color(rgba(if active {
-                            t.accent
-                        } else {
-                            t.text_secondary
-                        })),
-                )
+                        .w(px(icon_size))
+                        .h(px(icon_size))
+                        .text_color(rgba(icon_color)),
+                );
+            let mut wrap = div().relative().child(btn);
+            if tooltip_display == Some(id) && tooltip_progress > 0.005 {
+                wrap = wrap.child(render_anchored_tooltip(label, None, tooltip_progress, &t));
+            }
+            wrap
         };
 
+        let switcher = div()
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(BTN_GAP))
+            .p(px(TRACK_PAD))
+            .rounded(px(6.))
+            .bg(rgba(t.bg_sunken))
+            .border_1()
+            .border_color(rgba(t.border_color))
+            .when(has_active, |track| {
+                track.child(
+                    div()
+                        .absolute()
+                        .top(px(TRACK_PAD))
+                        .left(px(TRACK_PAD + slide_pos * STEP))
+                        .w(px(BTN_SIZE))
+                        .h(px(BTN_SIZE))
+                        .rounded(px(5.))
+                        .bg(rgba(t.bg_elevated)),
+                )
+            })
+            .child(panel_btn(
+                "sidebar-files-toggle",
+                "Explorer",
+                ICON_FILES,
+                16.0,
+                files_active,
+                PanelKind::Files,
+            ))
+            .child(panel_btn(
+                "sidebar-bookmarks-toggle",
+                "Bookmarks",
+                ICON_BOOKMARKS,
+                15.0,
+                bookmarks_active,
+                PanelKind::Bookmarks,
+            ))
+            .when(is_pdf, |track| {
+                track.child(panel_btn(
+                    "sidebar-pdf-toggle",
+                    "Pages",
+                    ICON_PDF,
+                    15.0,
+                    pdf_active,
+                    PanelKind::PdfPages,
+                ))
+            });
+
+        let root_bar_hover = self.root.clone();
         div()
             .id("sidebar-bottom-bar")
             .w_full()
@@ -3028,24 +3431,17 @@ impl gpui::RenderOnce for SidebarBottomBar {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.))
-            .px(px(6.))
-            .bg(rgba(t.bg_sunken))
+            .px(px(2.))
+            .bg(rgba(t.bg_canvas))
             .border_t_1()
             .border_color(rgba(t.border_subtle))
-            .child(panel_btn(
-                "sidebar-files-toggle",
-                ICON_FILES,
-                files_active,
-                PanelKind::Files,
-            ))
-            .when(is_pdf, |bar| {
-                bar.child(panel_btn(
-                    "sidebar-pdf-toggle",
-                    ICON_PDF,
-                    pdf_active,
-                    PanelKind::PdfPages,
-                ))
+            .on_hover(move |hovered, _, cx| {
+                if !*hovered {
+                    let _ = root_bar_hover.update(cx, |root, cx| {
+                        root.cool_toolbar_tooltip(cx);
+                    });
+                }
             })
+            .child(switcher)
     }
 }

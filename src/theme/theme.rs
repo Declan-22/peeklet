@@ -2,8 +2,8 @@ use super::color::{self, Palette};
 use gpui::{BoxShadow, FontWeight, Point, px, rgba};
 
 pub const FONT_UI: &str = "Google Sans Flex";
-pub const FONT_MONO: &str = "Geist Mono";
-pub const FONT_SERIF: &str = "Libre Baskerville";
+pub const FONT_MONO: &str = "Paper Mono";
+pub const FONT_SERIF: &str = "Geist Serif";
 // Default face for previewed text (overridable per file type).
 pub const FONT_TEXT: &str = "Google Sans Flex";
 
