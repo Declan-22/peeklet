@@ -12,6 +12,7 @@ pub mod menu;
 mod modals;
 pub mod panels;
 pub mod root;
+pub mod search;
 pub mod svg_view;
 pub mod syntax;
 pub mod tooltip;

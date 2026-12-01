@@ -423,8 +423,229 @@ fn decode_pdf_text_bytes(bytes: &[u8]) -> String {
     }
 }
 
-/// Extract positioned text spans for a single page using `lopdf`'s content stream
-/// decoder and font encodings.
+/// Parsed PDF `/ToUnicode` CMap (ISO 32000 §9.10.2).
+///
+/// Per the PDF spec, text extraction must consult `/ToUnicode` *before*
+/// `/Encoding`, because subset fonts frequently store shifted glyph/char codes
+/// in the content stream and rely on `/ToUnicode` for the true Unicode mapping.
+struct PdfToUnicodeMap {
+    /// Allowed byte lengths for character codes (from `codespacerange`), ordered longest-first.
+    code_lengths: Vec<usize>,
+    /// Map from `(code_byte_len, code_value)` to decoded Unicode string.
+    map: std::collections::HashMap<(usize, u32), String>,
+}
+
+impl PdfToUnicodeMap {
+    fn from_font_dict(doc: &lopdf::Document, font_dict: &lopdf::Dictionary) -> Option<Self> {
+        let obj = font_dict.get(b"ToUnicode").ok()?;
+        let stream = match obj {
+            lopdf::Object::Reference(id) => doc.get_object(*id).ok()?.as_stream().ok()?,
+            lopdf::Object::Stream(s) => s,
+            _ => return None,
+        };
+        let raw = stream
+            .decompressed_content()
+            .unwrap_or_else(|_| stream.content.clone());
+        let text = String::from_utf8_lossy(&raw);
+        Self::parse(&text)
+    }
+
+    fn parse(cmap: &str) -> Option<Self> {
+        let mut code_lengths: Vec<usize> = Vec::new();
+        let mut map: std::collections::HashMap<(usize, u32), String> =
+            std::collections::HashMap::new();
+
+        // Parse `begincodespacerange` .. `endcodespacerange`
+        for section in cmap_sections(cmap, "begincodespacerange", "endcodespacerange") {
+            let hexes = extract_hex_tokens(section);
+            for pair in hexes.chunks_exact(2) {
+                let byte_len = (pair[0].len() / 2).clamp(1, 4);
+                if !code_lengths.contains(&byte_len) {
+                    code_lengths.push(byte_len);
+                }
+            }
+        }
+
+        // Parse `beginbfchar` .. `endbfchar`
+        for section in cmap_sections(cmap, "beginbfchar", "endbfchar") {
+            let hexes = extract_hex_tokens(section);
+            for pair in hexes.chunks_exact(2) {
+                if let (Some((len, code)), Some(decoded)) =
+                    (parse_hex_code(pair[0]), decode_utf16_hex(pair[1]))
+                {
+                    if !code_lengths.contains(&len) {
+                        code_lengths.push(len);
+                    }
+                    map.insert((len, code), decoded);
+                }
+            }
+        }
+
+        // Parse `beginbfrange` .. `endbfrange`
+        for section in cmap_sections(cmap, "beginbfrange", "endbfrange") {
+            let mut pos = 0;
+            let bytes = section.as_bytes();
+            while let Some((start_hex, p1)) = next_hex_token(section, pos) {
+                let Some((end_hex, p2)) = next_hex_token(section, p1) else {
+                    break;
+                };
+                pos = p2;
+                let Some((len, start_code)) = parse_hex_code(start_hex) else {
+                    continue;
+                };
+                let Some((_, end_code)) = parse_hex_code(end_hex) else {
+                    continue;
+                };
+                if !code_lengths.contains(&len) {
+                    code_lengths.push(len);
+                }
+                // Skip whitespace to see if destination is `[<...> <...>]` or `<...>`.
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if pos < bytes.len() && bytes[pos] == b'[' {
+                    let Some(close) = section[pos..].find(']') else {
+                        break;
+                    };
+                    let arr_slice = &section[pos + 1..pos + close];
+                    let dsts = extract_hex_tokens(arr_slice);
+                    for (offset, dst_hex) in dsts.into_iter().enumerate() {
+                        let code = start_code.saturating_add(offset as u32);
+                        if code > end_code {
+                            break;
+                        }
+                        if let Some(decoded) = decode_utf16_hex(dst_hex) {
+                            map.insert((len, code), decoded);
+                        }
+                    }
+                    pos += close + 1;
+                } else if let Some((dst_hex, p3)) = next_hex_token(section, pos) {
+                    pos = p3;
+                    let count = end_code.saturating_sub(start_code).min(4096);
+                    if let Ok(base_val) = u32::from_str_radix(dst_hex, 16) {
+                        for offset in 0..=count {
+                            let code = start_code + offset;
+                            let target = base_val.wrapping_add(offset);
+                            if let Some(ch) = char::from_u32(target) {
+                                map.insert((len, code), ch.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if map.is_empty() {
+            return None;
+        }
+        code_lengths.sort_unstable_by(|a, b| b.cmp(a));
+        Some(Self { code_lengths, map })
+    }
+
+    fn decode(&self, bytes: &[u8]) -> Option<String> {
+        let mut out = String::new();
+        let mut i = 0;
+        let mut mapped_any = false;
+        while i < bytes.len() {
+            let mut matched = false;
+            for &len in &self.code_lengths {
+                if i + len <= bytes.len() {
+                    let mut code = 0u32;
+                    for &b in &bytes[i..i + len] {
+                        code = (code << 8) | (b as u32);
+                    }
+                    if let Some(s) = self.map.get(&(len, code)) {
+                        out.push_str(s);
+                        i += len;
+                        matched = true;
+                        mapped_any = true;
+                        break;
+                    }
+                }
+            }
+            if !matched {
+                let step = self.code_lengths.last().copied().unwrap_or(1).min(bytes.len() - i);
+                if step == 1 && bytes[i] >= 0x20 && bytes[i] != 0x7f {
+                    out.push(bytes[i] as char);
+                }
+                i += step.max(1);
+            }
+        }
+        mapped_any.then_some(out)
+    }
+}
+
+fn cmap_sections<'a>(text: &'a str, start_kw: &str, end_kw: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(s) = rest.find(start_kw) {
+        let after_start = &rest[s + start_kw.len()..];
+        let Some(e) = after_start.find(end_kw) else {
+            break;
+        };
+        out.push(&after_start[..e]);
+        rest = &after_start[e + end_kw.len()..];
+    }
+    out
+}
+
+fn next_hex_token<'a>(s: &'a str, from: usize) -> Option<(&'a str, usize)> {
+    let rel_start = s[from..].find('<')?;
+    let start = from + rel_start + 1;
+    let rel_end = s[start..].find('>')?;
+    let end = start + rel_end;
+    Some((s[start..end].trim(), end + 1))
+}
+
+fn extract_hex_tokens(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some((tok, next)) = next_hex_token(s, pos) {
+        if !tok.is_empty() {
+            out.push(tok);
+        }
+        pos = next;
+    }
+    out
+}
+
+fn parse_hex_code(hex: &str) -> Option<(usize, u32)> {
+    let clean: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if clean.is_empty() || clean.len() > 8 {
+        return None;
+    }
+    let byte_len = clean.len().div_ceil(2);
+    let val = u32::from_str_radix(&clean, 16).ok()?;
+    Some((byte_len, val))
+}
+
+fn decode_utf16_hex(hex: &str) -> Option<String> {
+    let clean: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if clean.is_empty() {
+        return None;
+    }
+    if clean.len() <= 4 {
+        let val = u32::from_str_radix(&clean, 16).ok()?;
+        return char::from_u32(val).map(|c| c.to_string());
+    }
+    let mut units = Vec::with_capacity(clean.len() / 4);
+    let bytes = clean.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if let Ok(u) = u16::from_str_radix(std::str::from_utf8(&bytes[i..i + 4]).ok()?, 16) {
+            units.push(u);
+        }
+        i += 4;
+    }
+    if units.is_empty() {
+        None
+    } else {
+        Some(String::from_utf16_lossy(&units))
+    }
+}
+
+/// Extract positioned text spans for a single page using `/ToUnicode` CMaps
+/// first (per ISO 32000 §9.10.2), falling back to `lopdf` font encodings.
 fn extract_lopdf_page_spans(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> Vec<PdfTextSpan> {
     let (mb_x0, mb_y0, mb_x1, mb_y1) = page_media_box(doc, page_id);
     let page_w = (mb_x1 - mb_x0).max(1.0);
@@ -439,9 +660,14 @@ fn extract_lopdf_page_spans(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> 
     };
 
     let fonts = doc.get_page_fonts(page_id).unwrap_or_default();
+    let mut to_unicode_maps: std::collections::HashMap<Vec<u8>, PdfToUnicodeMap> =
+        std::collections::HashMap::new();
     let mut encodings: std::collections::HashMap<Vec<u8>, lopdf::Encoding> =
         std::collections::HashMap::new();
     for (name, font_dict) in &fonts {
+        if let Some(cmap) = PdfToUnicodeMap::from_font_dict(doc, font_dict) {
+            to_unicode_maps.insert(name.clone(), cmap);
+        }
         if let Ok(enc) = font_dict.get_font_encoding(doc) {
             encodings.insert(name.clone(), enc);
         }
@@ -458,8 +684,20 @@ fn extract_lopdf_page_spans(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> 
 
     let decode_with_font = |bytes: &[u8],
                             cur_font: &[u8],
+                            to_unicode_maps: &std::collections::HashMap<Vec<u8>, PdfToUnicodeMap>,
                             encodings: &std::collections::HashMap<Vec<u8>, lopdf::Encoding>|
      -> String {
+        if let Some(cmap) = to_unicode_maps.get(cur_font) {
+            if let Some(decoded) = cmap.decode(bytes) {
+                let cleaned: String = decoded
+                    .chars()
+                    .filter(|&c| !c.is_control() || c == '\t')
+                    .collect();
+                if !cleaned.is_empty() {
+                    return cleaned;
+                }
+            }
+        }
         if let Some(enc) = encodings.get(cur_font) {
             if let Ok(decoded) = lopdf::Document::decode_text(enc, bytes) {
                 let cleaned: String = decoded
@@ -563,7 +801,12 @@ fn extract_lopdf_page_spans(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> 
                             for item in items {
                                 match item {
                                     lopdf::Object::String(b, _) => {
-                                        text.push_str(&decode_with_font(b, &cur_font, &encodings));
+                                        text.push_str(&decode_with_font(
+                                            b,
+                                            &cur_font,
+                                            &to_unicode_maps,
+                                            &encodings,
+                                        ));
                                     }
                                     _ => {
                                         if let Some(adj) = obj_as_f32(item) {
@@ -581,7 +824,12 @@ fn extract_lopdf_page_spans(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> 
                     _ => {
                         let str_idx = if op.operator == "\"" { 2 } else { 0 };
                         if let Some(lopdf::Object::String(b, _)) = op.operands.get(str_idx) {
-                            text.push_str(&decode_with_font(b, &cur_font, &encodings));
+                            text.push_str(&decode_with_font(
+                                b,
+                                &cur_font,
+                                &to_unicode_maps,
+                                &encodings,
+                            ));
                         }
                     }
                 }
@@ -1690,6 +1938,21 @@ mod tests {
         assert_eq!(&buf[4..7], &[palette.text[2], palette.text[1], palette.text[0]]);
         assert_eq!(buf[10], 255); // red channel preserved at R (index 2 of pixel 2)
         assert_eq!(buf[8], 0);    // blue channel stays 0
+    }
+
+    #[test]
+    fn to_unicode_cmap_decodes_shifted_subset_codes() {
+        let cmap = r#"
+            1 begincodespacerange
+            <00> <FF>
+            endcodespacerange
+            1 beginbfrange
+            <64> <7D> <0061>
+            endbfrange
+        "#;
+        let parsed = PdfToUnicodeMap::parse(cmap).expect("parse cmap");
+        // Byte 'h' (0x68) maps to 'e' (0x65), 'g' (0x67) maps to 'd' (0x64).
+        assert_eq!(parsed.decode(b"hg").as_deref(), Some("ed"));
     }
 
     #[test]

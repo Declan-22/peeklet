@@ -256,13 +256,9 @@ impl RootView {
         cx.notify();
     }
 
-    /// Jump the virtualized PDF viewport directly to `page_idx` (0-based).
-    pub(crate) fn jump_to_pdf_page(
-        &mut self,
-        page_idx: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Jump the virtualized PDF viewport directly to `page_idx` (0-based)
+    /// without requiring a `&mut Context` (used internally by search updates).
+    pub(super) fn scroll_pdf_to_page_quiet(&mut self, page_idx: usize, window: &mut Window) {
         let Some(path) = self
             .tabs
             .get(self.active_tab)
@@ -281,9 +277,19 @@ impl RootView {
                 let max_scroll = (total_h - view_h).max(0.0);
                 doc.scroll_offset = (y_top - PDF_TOP_PAD).clamp(0.0, max_scroll);
                 doc.active_page = page_idx;
-                cx.notify();
             }
         }
+    }
+
+    /// Jump the virtualized PDF viewport directly to `page_idx` (0-based).
+    pub(crate) fn jump_to_pdf_page(
+        &mut self,
+        page_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll_pdf_to_page_quiet(page_idx, window);
+        cx.notify();
     }
 
     fn active_pdf_path(&self) -> Option<String> {
@@ -1075,6 +1081,30 @@ impl RootView {
                                     .into_any_element(),
                             );
                         }
+                    }
+                }
+            }
+            // Highlight Ctrl+F search matches on this visible PDF page.
+            if self.search_open && !self.search_pdf_matches.is_empty() {
+                for (mi, m) in self.search_pdf_matches.iter().enumerate() {
+                    if m.display_page == index {
+                        let is_cur = mi == self.search_current;
+                        let bg = if is_cur {
+                            crate::theme::with_alpha(t.accent, 0.45)
+                        } else {
+                            crate::theme::with_alpha(t.warning, 0.30)
+                        };
+                        sel_rects.push(
+                            div()
+                                .absolute()
+                                .left(px(m.x0 * disp_w))
+                                .top(px(m.y0 * disp_h))
+                                .w(px(((m.x1 - m.x0) * disp_w).max(4.0)))
+                                .h(px(((m.y1 - m.y0) * disp_h).max(10.0)))
+                                .rounded(px(2.))
+                                .bg(rgba(bg))
+                                .into_any_element(),
+                        );
                     }
                 }
             }

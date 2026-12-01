@@ -15,7 +15,7 @@ use gpui::{
     App, ClipboardItem, Context, FocusHandle, Font, FontFeatures, FontStyle, FontWeight,
     HighlightStyle, Hsla, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Point, Render,
     ScrollDelta, ScrollWheelEvent, ShapedLine, StyledText, TextRun, WeakEntity, Window, deferred,
-    div, prelude::*, px, rgba,
+    div, prelude::*, px, rgba, svg,
 };
 
 use super::chrome::{
@@ -35,11 +35,15 @@ use super::media_io::{
 use super::media_view::{CropHandle, PdfSelection};
 use super::modals::{modal_button, settings_tab_button, settings_toggle};
 use super::panels::{DockSide, PanelKind};
+use super::search::{
+    GS_DIVIDER_H, GS_HEADER_H, GS_LINE_H, GS_PDF_LINE_H, GlobalSearchRow, GlobalSearchState,
+    GlobalSearchTabSource, PdfMatch, SearchOptions, TextMatch, find_pdf_matches, find_text_matches,
+};
 use super::svg_view;
 use super::syntax::{highlight_line_spans, is_code_path};
 use crate::editor::EditorState;
 use crate::persist::{Store, TabRecord};
-use crate::theme::{ThemeMode, WEIGHT_MEDIUM};
+use crate::theme::{ThemeMode, WEIGHT_MEDIUM, with_alpha};
 
 #[derive(Clone)]
 pub struct Tab {
@@ -49,6 +53,20 @@ pub struct Tab {
     pub path: Option<String>,
     /// Pinned tabs stay grouped at the start of the tab bar.
     pub pinned: bool,
+}
+
+impl Tab {
+    pub fn is_welcome(&self) -> bool {
+        self.path.is_none() && self.title == "Welcome"
+    }
+
+    pub fn is_global_search(&self) -> bool {
+        self.path.is_none() && self.title == "Global Search"
+    }
+
+    pub fn is_special(&self) -> bool {
+        self.is_welcome() || self.is_global_search()
+    }
 }
 
 #[derive(Clone)]
@@ -461,6 +479,26 @@ pub struct RootView {
     /// Open/close fade progress in `0.0..=1.0` for the PDF Colors modal.
     pub pdf_color_popup_progress: f32,
     pdf_color_popup_animating: bool,
+    // -- toolbar expandable find & replace bar (`Ctrl+F`) --
+    pub search_open: bool,
+    pub search_progress: f32,
+    search_animating: bool,
+    pub search_query: String,
+    pub search_replace: String,
+    pub search_replace_open: bool,
+    /// `Some(0)` = find input focused, `Some(1)` = replace input focused, `None` = editor focused.
+    pub search_focused: Option<u8>,
+    pub search_case_sensitive: bool,
+    pub search_whole_word: bool,
+    pub search_regex: bool,
+    pub search_in_selection: bool,
+    search_selection_range: Option<(usize, usize)>,
+    pub search_text_matches: Vec<TextMatch>,
+    pub search_pdf_matches: Vec<PdfMatch>,
+    pub search_current: usize,
+    pub search_regex_error: bool,
+    /// Per-tab state for `Global Search` (`Ctrl+Shift+F`) tabs.
+    pub(crate) global_searches: HashMap<usize, GlobalSearchState>,
     pub(super) image_zoom: f32,
     pub(super) image_zoom_target: f32,
     pub(super) image_pan: (f32, f32),
@@ -804,6 +842,23 @@ impl RootView {
             pdf_color_popup_open: false,
             pdf_color_popup_progress: 0.0,
             pdf_color_popup_animating: false,
+            search_open: false,
+            search_progress: 0.0,
+            search_animating: false,
+            search_query: String::new(),
+            search_replace: String::new(),
+            search_replace_open: false,
+            search_focused: None,
+            search_case_sensitive: false,
+            search_whole_word: false,
+            search_regex: false,
+            search_in_selection: false,
+            search_selection_range: None,
+            search_text_matches: Vec::new(),
+            search_pdf_matches: Vec::new(),
+            search_current: 0,
+            search_regex_error: false,
+            global_searches: HashMap::new(),
             image_zoom: 1.0,
             image_zoom_target: 1.0,
             image_pan: (0.0, 0.0),
@@ -1006,16 +1061,25 @@ impl RootView {
         self.store.set("panels.right.visible", opt(self.visible_right));
         self.store.set("panels.left.width", &self.left_width.to_string());
         self.store.set("panels.right.width", &self.right_width.to_string());
-        self.store.set("tabs.active", &self.active_tab.to_string());
         let records: Vec<TabRecord> = self
             .tabs
             .iter()
+            .filter(|t| !t.is_global_search())
             .map(|t| TabRecord {
                 title: t.title.clone(),
                 path: t.path.clone(),
                 pinned: t.pinned,
             })
             .collect();
+        let saved_active = self
+            .tabs
+            .iter()
+            .take(self.active_tab + 1)
+            .filter(|t| !t.is_global_search())
+            .count()
+            .saturating_sub(1)
+            .min(records.len().saturating_sub(1));
+        self.store.set("tabs.active", &saved_active.to_string());
         self.store.set_tabs(&records);
     }
 
@@ -1058,6 +1122,9 @@ impl RootView {
                 self.image_toolbar_tool = 0;
             }
             self.sync_sidebar_for_active_tab();
+            if self.search_open {
+                self.recompute_search_matches(false, None);
+            }
             self.save_layout();
             cx.notify();
         }
@@ -1114,6 +1181,7 @@ impl RootView {
         self.dirty_tabs.remove(&id);
         self.saved_text_hash.remove(&id);
         self.editors.remove(&id);
+        self.global_searches.remove(&id);
         self.tab_sidebar_panels.remove(&id);
         if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
             self.tabs.remove(i);
@@ -1135,6 +1203,9 @@ impl RootView {
                 self.active_tab = i.min(self.tabs.len() - 1);
             }
             self.sync_sidebar_for_active_tab();
+            if self.search_open {
+                self.recompute_search_matches(false, None);
+            }
             self.save_layout();
             cx.notify();
         }
@@ -1161,6 +1232,9 @@ impl RootView {
         if let Some(idx) = self.tabs.iter().position(|t| t.id == keep_id) {
             self.active_tab = idx;
             self.sync_sidebar_for_active_tab();
+            if self.search_open {
+                self.recompute_search_matches(false, None);
+            }
             self.save_layout();
             cx.notify();
         }
@@ -1499,7 +1573,7 @@ impl RootView {
 
     pub(super) fn active_editor_mut(&mut self) -> Option<&mut EditorState> {
         let tab = self.tabs.get(self.active_tab)?;
-        if tab.title == "Welcome" {
+        if tab.is_special() {
             return None;
         }
         Some(self.editors.entry(tab.id).or_insert_with(EditorState::new))
@@ -1507,13 +1581,13 @@ impl RootView {
 
     /// Reset the caret blink phase so it stays visible for a full 530ms half-
     /// period after any click, cursor move, or edit instead of flashing off.
-    fn reset_caret_blink(&mut self) {
+    pub(crate) fn reset_caret_blink(&mut self) {
         self.caret_blink_epoch = Instant::now();
         self.last_caret_visible = true;
     }
 
     /// Crisp on/off caret visibility derived from `caret_blink_epoch`.
-    fn caret_visible(&self) -> bool {
+    pub(crate) fn caret_visible(&self) -> bool {
         const HALF_PERIOD_MS: u128 = 530;
         (self.caret_blink_epoch.elapsed().as_millis() / HALF_PERIOD_MS) % 2 == 0
     }
@@ -1557,8 +1631,241 @@ impl RootView {
                     self.cycle_tab(-1, window, cx);
                     return;
                 }
+                "f" if !mods.shift => {
+                    if self.active_is_global_search() {
+                        if let Some(gs) = self.active_global_search_mut() {
+                            gs.focused_field = Some(0);
+                        }
+                        self.reset_caret_blink();
+                        cx.notify();
+                    } else {
+                        self.open_search(window, cx);
+                    }
+                    return;
+                }
+                "f" if mods.shift => {
+                    self.open_global_search(window, cx);
+                    return;
+                }
                 _ => {}
             }
+        }
+        // When the active tab is Global Search and its search/replace bar has
+        // focus, route typing, navigation, and clipboard shortcuts to it.
+        if self.active_is_global_search() {
+            let focused_field = self.active_global_search().and_then(|gs| gs.focused_field);
+            let ctrl = (mods.control || mods.platform) && !mods.alt;
+            if mods.alt && ev.keystroke.key.as_str() == "enter" {
+                self.global_search_open_current_match(window, cx);
+                return;
+            }
+            if let Some(focused) = focused_field {
+                let vh = Self::viewport_h(window);
+                match ev.keystroke.key.as_str() {
+                    "escape" => {
+                        if let Some(gs) = self.active_global_search_mut() {
+                            gs.focused_field = None;
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    "tab" => {
+                        if let Some(gs) = self.active_global_search_mut() {
+                            if gs.replace_open {
+                                gs.focused_field = Some(if focused == 0 { 1 } else { 0 });
+                                self.reset_caret_blink();
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
+                    "enter" => {
+                        if focused == 1 {
+                            self.global_search_replace_current(window, cx);
+                        } else if mods.shift {
+                            self.global_search_prev(vh, cx);
+                        } else {
+                            self.global_search_next(vh, cx);
+                        }
+                        return;
+                    }
+                    "backspace" => {
+                        if let Some(gs) = self.active_global_search_mut() {
+                            let target = if focused == 1 {
+                                &mut gs.replace
+                            } else {
+                                &mut gs.query
+                            };
+                            if ctrl {
+                                target.clear();
+                            } else {
+                                target.pop();
+                            }
+                            if focused == 0 {
+                                gs.excerpt_expansions.clear();
+                            }
+                        }
+                        if focused == 0 {
+                            self.recompute_global_search(Some(vh));
+                        }
+                        self.reset_caret_blink();
+                        cx.notify();
+                        return;
+                    }
+                    "v" if ctrl => {
+                        if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                            let clean = clip.replace(['\r', '\n'], " ");
+                            if let Some(gs) = self.active_global_search_mut() {
+                                if focused == 1 {
+                                    gs.replace.push_str(&clean);
+                                } else {
+                                    gs.query.push_str(&clean);
+                                    gs.excerpt_expansions.clear();
+                                }
+                            }
+                            if focused == 0 {
+                                self.recompute_global_search(Some(vh));
+                            }
+                            self.reset_caret_blink();
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "c" if ctrl => {
+                        if let Some(text) = self.active_global_search().map(|gs| {
+                            if focused == 1 {
+                                gs.replace.clone()
+                            } else {
+                                gs.query.clone()
+                            }
+                        }) {
+                            if !text.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            }
+                        }
+                        return;
+                    }
+                    _ => {
+                        if !ctrl && !mods.alt {
+                            if let Some(ch) = &ev.keystroke.key_char {
+                                if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
+                                    if let Some(gs) = self.active_global_search_mut() {
+                                        if focused == 1 {
+                                            gs.replace.push_str(ch);
+                                        } else {
+                                            gs.query.push_str(ch);
+                                            gs.excerpt_expansions.clear();
+                                        }
+                                    }
+                                    if focused == 0 {
+                                        self.recompute_global_search(Some(vh));
+                                    }
+                                    self.reset_caret_blink();
+                                    cx.notify();
+                                    return;
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        // When the toolbar search/replace input has focus, route typing, Enter,
+        // Escape, Backspace, and clipboard shortcuts to it instead of the document.
+        if self.search_open && self.search_focused.is_some() {
+            let focused = self.search_focused.unwrap_or(0);
+            let ctrl = (mods.control || mods.platform) && !mods.alt;
+            match ev.keystroke.key.as_str() {
+                "escape" => {
+                    self.close_search(cx);
+                    return;
+                }
+                "enter" => {
+                    if focused == 1 {
+                        self.search_replace_current(window, cx);
+                    } else if mods.shift {
+                        self.search_prev(window, cx);
+                    } else {
+                        self.search_next(window, cx);
+                    }
+                    return;
+                }
+                "tab" => {
+                    if self.search_replace_open {
+                        self.search_focused = Some(if focused == 0 { 1 } else { 0 });
+                        self.reset_caret_blink();
+                        cx.notify();
+                    }
+                    return;
+                }
+                "backspace" => {
+                    let target = if focused == 1 {
+                        &mut self.search_replace
+                    } else {
+                        &mut self.search_query
+                    };
+                    if ctrl {
+                        target.clear();
+                    } else {
+                        target.pop();
+                    }
+                    if focused == 0 {
+                        self.recompute_search_matches(true, Some(window));
+                    }
+                    self.reset_caret_blink();
+                    cx.notify();
+                    return;
+                }
+                "v" if ctrl => {
+                    if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        let clean = clip.replace(['\r', '\n'], " ");
+                        if focused == 1 {
+                            self.search_replace.push_str(&clean);
+                        } else {
+                            self.search_query.push_str(&clean);
+                            self.recompute_search_matches(true, Some(window));
+                        }
+                        self.reset_caret_blink();
+                        cx.notify();
+                    }
+                    return;
+                }
+                "c" if ctrl => {
+                    let text = if focused == 1 {
+                        self.search_replace.clone()
+                    } else {
+                        self.search_query.clone()
+                    };
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                    return;
+                }
+                _ => {
+                    if !ctrl && !mods.alt {
+                        if let Some(ch) = &ev.keystroke.key_char {
+                            if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
+                                if focused == 1 {
+                                    self.search_replace.push_str(ch);
+                                } else {
+                                    self.search_query.push_str(ch);
+                                    self.recompute_search_matches(true, Some(window));
+                                }
+                                self.reset_caret_blink();
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        if ev.keystroke.key.as_str() == "escape" && self.search_open {
+            self.close_search(cx);
+            return;
         }
         // Image viewer tool shortcuts (`1`–`6`, plus `Escape` / `Enter` in crop mode).
         if self.active_is_image() && !self.settings_open && self.close_confirm.is_none() {
@@ -1795,7 +2102,7 @@ impl RootView {
         let Some((tab_id, font_family)) = self
             .tabs
             .get(self.active_tab)
-            .filter(|tab| tab.title != "Welcome")
+            .filter(|tab| !tab.is_special())
             .map(|tab| (tab.id, self.font_family_for_path(tab.path.as_deref())))
         else {
             return;
@@ -1969,7 +2276,7 @@ impl RootView {
         let Some(tab_id) = self
             .tabs
             .get(self.active_tab)
-            .filter(|tab| tab.title != "Welcome")
+            .filter(|tab| !tab.is_special())
             .map(|tab| tab.id)
         else {
             return;
@@ -2246,6 +2553,689 @@ impl RootView {
         self.pdf_color_preset = preset;
         self.store.set("pdf.color_preset", preset.as_str());
         self.invalidate_all_pdf_palettes(cx);
+        cx.notify();
+    }
+
+    // ----- toolbar Ctrl+F find & replace -----
+
+    pub fn search_match_count(&self) -> usize {
+        if self.active_is_pdf() {
+            self.search_pdf_matches.len()
+        } else {
+            self.search_text_matches.len()
+        }
+    }
+
+    fn search_options(&self) -> SearchOptions {
+        SearchOptions {
+            case_sensitive: self.search_case_sensitive,
+            whole_word: self.search_whole_word,
+            use_regex: self.search_regex,
+        }
+    }
+
+    fn animate_search_bar(&mut self, cx: &mut Context<Self>) {
+        if self.search_animating {
+            cx.notify();
+            return;
+        }
+        self.search_animating = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+                let mut done = false;
+                let alive = this
+                    .update(cx, |root, cx| {
+                        let target = if root.search_open { 1.0 } else { 0.0 };
+                        let delta = target - root.search_progress;
+                        if delta.abs() < 0.01 {
+                            root.search_progress = target;
+                            root.search_animating = false;
+                            if target == 0.0 {
+                                root.search_replace_open = false;
+                            }
+                            done = true;
+                        } else {
+                            root.search_progress += delta * 0.30;
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive || done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sel) = self.active_editor_mut().and_then(|ed| ed.selected_text()) {
+            if !sel.is_empty() && !sel.contains('\n') && sel.len() <= 160 {
+                self.search_query = sel;
+            }
+        }
+        self.search_open = true;
+        self.search_focused = Some(0);
+        self.reset_caret_blink();
+        self.recompute_search_matches(true, Some(window));
+        self.animate_search_bar(cx);
+    }
+
+    pub fn close_search(&mut self, cx: &mut Context<Self>) {
+        if !self.search_open && self.search_progress <= 0.005 {
+            return;
+        }
+        self.search_open = false;
+        self.search_focused = None;
+        self.reset_caret_blink();
+        self.search_text_matches.clear();
+        self.search_pdf_matches.clear();
+        self.search_current = 0;
+        self.search_regex_error = false;
+        self.animate_search_bar(cx);
+    }
+
+    pub fn toggle_search_case(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_case_sensitive = !self.search_case_sensitive;
+        self.recompute_search_matches(true, Some(window));
+        cx.notify();
+    }
+
+    pub fn toggle_search_whole_word(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_whole_word = !self.search_whole_word;
+        self.recompute_search_matches(true, Some(window));
+        cx.notify();
+    }
+
+    pub fn toggle_search_regex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_regex = !self.search_regex;
+        self.recompute_search_matches(true, Some(window));
+        cx.notify();
+    }
+
+    pub fn toggle_search_replace(&mut self, cx: &mut Context<Self>) {
+        self.search_replace_open = !self.search_replace_open;
+        if self.search_replace_open {
+            self.search_focused = Some(1);
+            self.reset_caret_blink();
+        } else if self.search_focused == Some(1) {
+            self.search_focused = Some(0);
+            self.reset_caret_blink();
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_search_in_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_in_selection = !self.search_in_selection;
+        if self.search_in_selection {
+            self.search_selection_range = self.active_editor_mut().and_then(|ed| {
+                let (c0, c1) = ed.selection_range()?;
+                Some((ed.char_to_byte(c0), ed.char_to_byte(c1)))
+            });
+        } else {
+            self.search_selection_range = None;
+        }
+        self.recompute_search_matches(true, Some(window));
+        cx.notify();
+    }
+
+    pub fn select_all_search_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_is_pdf() {
+            self.pdf_select_all(cx);
+            return;
+        }
+        let Some(first) = self.search_text_matches.first().copied() else {
+            return;
+        };
+        let last = self.search_text_matches.last().copied().unwrap_or(first);
+        if let Some(ed) = self.active_editor_mut() {
+            let c0 = ed.byte_to_char(first.start);
+            let c1 = ed.byte_to_char(last.end);
+            ed.select_char_range(c0, c1);
+            let line = ed.char_to_line(c0);
+            let view_h = Self::viewport_h(window);
+            self.scroll_offset = ((line as f32 * PREVIEW_LINE_HEIGHT) - view_h * 0.35).max(0.0);
+        }
+        self.search_focused = None;
+        cx.notify();
+    }
+
+    pub fn recompute_search_matches(
+        &mut self,
+        jump_to_match: bool,
+        window: Option<&mut Window>,
+    ) {
+        let opts = self.search_options();
+        self.search_regex_error = false;
+        if self.active_is_pdf() {
+            self.search_text_matches.clear();
+            let path = self
+                .tabs
+                .get(self.active_tab)
+                .and_then(|t| t.path.clone());
+            let res = path
+                .as_deref()
+                .and_then(|p| self.pdf_docs.get(p))
+                .map(|doc| {
+                    find_pdf_matches(&doc.page_order, &doc.page_texts, &self.search_query, opts)
+                });
+            match res {
+                Some(Ok(matches)) => self.search_pdf_matches = matches,
+                Some(Err(_)) => {
+                    self.search_pdf_matches.clear();
+                    self.search_regex_error = true;
+                }
+                None => self.search_pdf_matches.clear(),
+            }
+            if self.search_pdf_matches.is_empty() {
+                self.search_current = 0;
+            } else {
+                self.search_current = self.search_current.min(self.search_pdf_matches.len() - 1);
+                if jump_to_match {
+                    if let Some(win) = window {
+                        let target_page = self.search_pdf_matches[self.search_current].display_page;
+                        self.scroll_pdf_to_page_quiet(target_page, win);
+                    }
+                }
+            }
+            return;
+        }
+
+        self.search_pdf_matches.clear();
+        let text = self
+            .active_editor_mut()
+            .map(|ed| ed.text_string())
+            .unwrap_or_default();
+        let scope = if self.search_in_selection {
+            self.search_selection_range
+        } else {
+            None
+        };
+        match find_text_matches(&text, &self.search_query, opts, scope) {
+            Ok(matches) => self.search_text_matches = matches,
+            Err(_) => {
+                self.search_text_matches.clear();
+                self.search_regex_error = true;
+            }
+        }
+        if self.search_text_matches.is_empty() {
+            self.search_current = 0;
+        } else {
+            self.search_current = self.search_current.min(self.search_text_matches.len() - 1);
+            if jump_to_match {
+                self.focus_current_text_match(window);
+            }
+        }
+    }
+
+    fn focus_current_text_match(&mut self, window: Option<&mut Window>) {
+        let Some(m) = self.search_text_matches.get(self.search_current).copied() else {
+            return;
+        };
+        let mut target_line = None;
+        if let Some(ed) = self.active_editor_mut() {
+            let c0 = ed.byte_to_char(m.start);
+            let c1 = ed.byte_to_char(m.end);
+            ed.select_char_range(c0, c1);
+            target_line = Some(ed.char_to_line(c0));
+        }
+        if let (Some(line), Some(win)) = (target_line, window) {
+            let view_h = Self::viewport_h(win);
+            self.scroll_offset = ((line as f32 * PREVIEW_LINE_HEIGHT) - view_h * 0.35).max(0.0);
+        }
+    }
+
+    pub fn search_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.search_match_count();
+        if count == 0 {
+            return;
+        }
+        self.search_current = (self.search_current + 1) % count;
+        if self.active_is_pdf() {
+            let page = self.search_pdf_matches[self.search_current].display_page;
+            self.jump_to_pdf_page(page, window, cx);
+        } else {
+            self.focus_current_text_match(Some(window));
+            cx.notify();
+        }
+    }
+
+    pub fn search_prev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.search_match_count();
+        if count == 0 {
+            return;
+        }
+        self.search_current = if self.search_current == 0 {
+            count - 1
+        } else {
+            self.search_current - 1
+        };
+        if self.active_is_pdf() {
+            let page = self.search_pdf_matches[self.search_current].display_page;
+            self.jump_to_pdf_page(page, window, cx);
+        } else {
+            self.focus_current_text_match(Some(window));
+            cx.notify();
+        }
+    }
+
+    // ---------- Global Search (`Ctrl+Shift+F`) ----------
+
+    pub fn active_is_global_search(&self) -> bool {
+        self.tabs
+            .get(self.active_tab)
+            .is_some_and(Tab::is_global_search)
+    }
+
+    pub fn active_global_search(&self) -> Option<&GlobalSearchState> {
+        let tab = self.tabs.get(self.active_tab)?;
+        if !tab.is_global_search() {
+            return None;
+        }
+        self.global_searches.get(&tab.id)
+    }
+
+    pub fn active_global_search_mut(&mut self) -> Option<&mut GlobalSearchState> {
+        let tab = self.tabs.get(self.active_tab)?;
+        if !tab.is_global_search() {
+            return None;
+        }
+        let id = tab.id;
+        Some(
+            self.global_searches
+                .entry(id)
+                .or_insert_with(GlobalSearchState::new_focused),
+        )
+    }
+
+    /// `Ctrl+Shift+F`: open a new `Global Search` tab immediately to the right
+    /// of the active tab (or focus the search input if already on one).
+    pub fn open_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_is_global_search() {
+            if let Some(gs) = self.active_global_search_mut() {
+                gs.focused_field = Some(0);
+            }
+            self.reset_caret_blink();
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return;
+        }
+
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let pinned_end = self.tabs.iter().take_while(|t| t.pinned).count();
+        let insert_idx = (self.active_tab + 1)
+            .max(pinned_end)
+            .min(self.tabs.len());
+        self.tabs.insert(
+            insert_idx,
+            Tab {
+                id,
+                title: "Global Search".into(),
+                path: None,
+                pinned: false,
+            },
+        );
+        self.global_searches
+            .insert(id, GlobalSearchState::new_focused());
+        self.close_search(cx);
+        self.activate_tab(id, cx);
+        self.reset_caret_blink();
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Re-run the active Global Search tab's query across all currently open tabs.
+    /// Reads directly from in-memory `EditorState` ropes and extracted PDF text
+    /// spans without touching disk or mounting full files.
+    pub fn recompute_global_search(&mut self, viewport_h: Option<f32>) {
+        let Some(gs_tab_id) = self
+            .tabs
+            .get(self.active_tab)
+            .filter(|t| t.is_global_search())
+            .map(|t| t.id)
+        else {
+            return;
+        };
+
+        // Snapshot lightweight descriptors for all open searchable tabs.
+        let mut sources: Vec<GlobalSearchTabSource<'_>> = Vec::new();
+        for tab in &self.tabs {
+            if tab.is_special() {
+                continue;
+            }
+            match viewer_kind(tab.path.as_deref()) {
+                ViewerKind::Text | ViewerKind::Csv | ViewerKind::Svg => {
+                    if let Some(ed) = self.editors.get(&tab.id) {
+                        sources.push(GlobalSearchTabSource::Text {
+                            tab_id: tab.id,
+                            title: &tab.title,
+                            path: tab.path.as_deref(),
+                            text: ed.text_string(),
+                        });
+                    }
+                }
+                ViewerKind::Pdf => {
+                    if let Some(doc) = tab.path.as_deref().and_then(|p| self.pdf_docs.get(p)) {
+                        sources.push(GlobalSearchTabSource::Pdf {
+                            tab_id: tab.id,
+                            title: &tab.title,
+                            path: tab.path.as_deref(),
+                            page_order: &doc.page_order,
+                            page_texts: &doc.page_texts,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let gs = self
+            .global_searches
+            .entry(gs_tab_id)
+            .or_insert_with(GlobalSearchState::new_focused);
+        gs.run_search(&sources);
+        if let Some(vh) = viewport_h {
+            let max_s = (gs.total_height - vh.max(120.0)).max(0.0);
+            gs.scroll_y = gs.scroll_y.clamp(0.0, max_s);
+        }
+    }
+
+    pub fn global_search_next(&mut self, viewport_h: f32, cx: &mut Context<Self>) {
+        if let Some(gs) = self.active_global_search_mut() {
+            let total = gs.total_matches();
+            if total == 0 {
+                return;
+            }
+            gs.current_match = (gs.current_match + 1) % total;
+            gs.scroll_to_current_match(viewport_h);
+            cx.notify();
+        }
+    }
+
+    pub fn global_search_prev(&mut self, viewport_h: f32, cx: &mut Context<Self>) {
+        if let Some(gs) = self.active_global_search_mut() {
+            let total = gs.total_matches();
+            if total == 0 {
+                return;
+            }
+            gs.current_match = if gs.current_match == 0 {
+                total - 1
+            } else {
+                gs.current_match - 1
+            };
+            gs.scroll_to_current_match(viewport_h);
+            cx.notify();
+        }
+    }
+
+    pub fn global_search_toggle_case(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(gs) = self.active_global_search_mut() {
+            gs.opts.case_sensitive = !gs.opts.case_sensitive;
+            gs.excerpt_expansions.clear();
+        }
+        let vh = Self::viewport_h(window);
+        self.recompute_global_search(Some(vh));
+        cx.notify();
+    }
+
+    pub fn global_search_toggle_word(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(gs) = self.active_global_search_mut() {
+            gs.opts.whole_word = !gs.opts.whole_word;
+            gs.excerpt_expansions.clear();
+        }
+        let vh = Self::viewport_h(window);
+        self.recompute_global_search(Some(vh));
+        cx.notify();
+    }
+
+    pub fn global_search_toggle_regex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(gs) = self.active_global_search_mut() {
+            gs.opts.use_regex = !gs.opts.use_regex;
+            gs.excerpt_expansions.clear();
+        }
+        let vh = Self::viewport_h(window);
+        self.recompute_global_search(Some(vh));
+        cx.notify();
+    }
+
+    pub fn global_search_toggle_collapse_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(gs) = self.active_global_search_mut() {
+            gs.toggle_collapse_all();
+            cx.notify();
+        }
+    }
+
+    pub fn global_search_toggle_replace(&mut self, cx: &mut Context<Self>) {
+        if let Some(gs) = self.active_global_search_mut() {
+            gs.replace_open = !gs.replace_open;
+            if gs.replace_open {
+                gs.focused_field = Some(1);
+            } else if gs.focused_field == Some(1) {
+                gs.focused_field = Some(0);
+            }
+        }
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub fn global_search_replace_current(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((loc, replacement)) = self.active_global_search().and_then(|gs| {
+            let loc = gs.match_locs.get(gs.current_match).copied()?;
+            Some((loc, gs.replace.clone()))
+        }) else {
+            return;
+        };
+        if loc.pdf_page.is_some() {
+            return;
+        }
+        let rep_chars = replacement.chars().count();
+        let mut modified = false;
+        if let Some(ed) = self.editors.get_mut(&loc.tab_id) {
+            let c0 = ed.byte_to_char(loc.byte_start);
+            let c1 = ed.byte_to_char(loc.byte_end);
+            ed.replace_char_range(c0, c1, &replacement, c0 + rep_chars, None);
+            modified = true;
+        }
+        if modified {
+            self.mark_tab_dirty(loc.tab_id);
+            let vh = Self::viewport_h(window);
+            self.recompute_global_search(Some(vh));
+            if let Some(gs) = self.active_global_search_mut() {
+                gs.scroll_to_current_match(vh);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn global_search_replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((locs, replacement)) = self
+            .active_global_search()
+            .map(|gs| (gs.match_locs.clone(), gs.replace.clone()))
+        else {
+            return;
+        };
+        if locs.is_empty() {
+            return;
+        }
+        // Group text matches by tab_id and replace in reverse byte order per tab.
+        let mut by_tab: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        for loc in locs {
+            if loc.pdf_page.is_none() {
+                by_tab
+                    .entry(loc.tab_id)
+                    .or_default()
+                    .push((loc.byte_start, loc.byte_end));
+            }
+        }
+        let rep_chars = replacement.chars().count();
+        let mut modified_tabs = Vec::new();
+        for (tab_id, mut ranges) in by_tab {
+            ranges.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            if let Some(ed) = self.editors.get_mut(&tab_id) {
+                for (bs, be) in ranges {
+                    let c0 = ed.byte_to_char(bs);
+                    let c1 = ed.byte_to_char(be);
+                    ed.replace_char_range(c0, c1, &replacement, c0 + rep_chars, None);
+                }
+                modified_tabs.push(tab_id);
+            }
+        }
+        for tab_id in modified_tabs {
+            self.mark_tab_dirty(tab_id);
+        }
+        let vh = Self::viewport_h(window);
+        self.recompute_global_search(Some(vh));
+        cx.notify();
+    }
+
+    pub fn global_search_toggle_collapse_file(
+        &mut self,
+        target_tab_id: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(gs) = self.active_global_search_mut() {
+            gs.toggle_collapse_tab(target_tab_id);
+            cx.notify();
+        }
+    }
+
+    pub fn global_search_expand_excerpt(
+        &mut self,
+        target_tab_id: usize,
+        excerpt_idx: usize,
+        up: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        const EXPAND_STEP: usize = 5;
+        if let Some(gs) = self.active_global_search_mut() {
+            let entry = gs
+                .excerpt_expansions
+                .entry((target_tab_id, excerpt_idx))
+                .or_insert((0, 0));
+            if up {
+                entry.0 += EXPAND_STEP;
+            } else {
+                entry.1 += EXPAND_STEP;
+            }
+        }
+        let vh = Self::viewport_h(window);
+        self.recompute_global_search(Some(vh));
+        cx.notify();
+    }
+
+    pub fn global_search_jump_to_match(
+        &mut self,
+        target_tab_id: usize,
+        byte_start: usize,
+        byte_end: usize,
+        pdf_page: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.tabs.iter().any(|t| t.id == target_tab_id) {
+            return;
+        }
+        self.activate_tab(target_tab_id, cx);
+        if let Some(page) = pdf_page {
+            self.jump_to_pdf_page(page, window, cx);
+            return;
+        }
+        let mut target_line = None;
+        if let Some(ed) = self.editors.get_mut(&target_tab_id) {
+            let c0 = ed.byte_to_char(byte_start);
+            let c1 = ed.byte_to_char(byte_end);
+            ed.select_char_range(c0, c1);
+            target_line = Some(ed.char_to_line(c0));
+        }
+        if let Some(line) = target_line {
+            let view_h = Self::viewport_h(window);
+            self.scroll_offset = ((line as f32 * PREVIEW_LINE_HEIGHT) - view_h * 0.35).max(0.0);
+        }
+        self.reset_caret_blink();
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub fn global_search_open_current_match(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self
+            .active_global_search()
+            .and_then(|gs| gs.match_locs.get(gs.current_match).copied());
+        if let Some(loc) = loc {
+            self.global_search_jump_to_match(
+                loc.tab_id,
+                loc.byte_start,
+                loc.byte_end,
+                loc.pdf_page,
+                window,
+                cx,
+            );
+        }
+    }
+
+    pub fn scroll_global_search(&mut self, delta_y: f32, viewport_h: f32, cx: &mut Context<Self>) {
+        if let Some(gs) = self.active_global_search_mut() {
+            let max_s = (gs.total_height - viewport_h.max(120.0)).max(0.0);
+            let next = (gs.scroll_y - delta_y).clamp(0.0, max_s);
+            if (next - gs.scroll_y).abs() > 0.1 {
+                gs.scroll_y = next;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn search_replace_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_is_pdf() {
+            return;
+        }
+        let Some(m) = self.search_text_matches.get(self.search_current).copied() else {
+            return;
+        };
+        let replacement = self.search_replace.clone();
+        let rep_chars = replacement.chars().count();
+        if let Some(ed) = self.active_editor_mut() {
+            let c0 = ed.byte_to_char(m.start);
+            let c1 = ed.byte_to_char(m.end);
+            ed.replace_char_range(c0, c1, &replacement, c0 + rep_chars, None);
+        }
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            self.mark_tab_dirty(tab.id);
+        }
+        self.recompute_search_matches(true, Some(window));
+        cx.notify();
+    }
+
+    pub fn search_replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_is_pdf() || self.search_text_matches.is_empty() {
+            return;
+        }
+        let matches = self.search_text_matches.clone();
+        let replacement = self.search_replace.clone();
+        let rep_chars = replacement.chars().count();
+        if let Some(ed) = self.active_editor_mut() {
+            for m in matches.into_iter().rev() {
+                let c0 = ed.byte_to_char(m.start);
+                let c1 = ed.byte_to_char(m.end);
+                ed.replace_char_range(c0, c1, &replacement, c0 + rep_chars, None);
+            }
+        }
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            self.mark_tab_dirty(tab.id);
+        }
+        self.recompute_search_matches(true, Some(window));
         cx.notify();
     }
 
@@ -3670,7 +4660,7 @@ impl RootView {
             }
         }
         let tab = self.tabs.get(self.active_tab)?;
-        if tab.title == "Welcome" {
+        if tab.is_special() {
             return None;
         }
         let path = tab.path.as_deref();
@@ -3836,7 +4826,7 @@ impl RootView {
         if tab.path.is_some() {
             return SaveStep::WriteActive;
         }
-        if tab.title == "Welcome" || tab.title.is_empty() {
+        if tab.is_special() || tab.title.is_empty() {
             return SaveStep::Nothing;
         }
         SaveStep::AskDialog(format!("{}.txt", tab.title))
@@ -3955,6 +4945,580 @@ impl RootView {
 
     // ----- render -----
 
+    /// Merge syntax foreground spans and search-match background spans into
+    /// strictly sorted, non-overlapping `StyledText` highlight ranges.
+    fn merge_syntax_and_match_highlights(
+        text_len: usize,
+        default_color: u32,
+        syntax_spans: &[(u32, usize, usize)],
+        matches: &[(usize, usize, usize)],
+        current_match: usize,
+        match_bg: u32,
+        active_match_bg: u32,
+    ) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+        if text_len == 0 {
+            return Vec::new();
+        }
+        let mut cuts: Vec<usize> = Vec::with_capacity((syntax_spans.len() + matches.len()) * 2);
+        for &(_, s, e) in syntax_spans {
+            let s = s.min(text_len);
+            let e = e.min(text_len);
+            if s < e {
+                cuts.push(s);
+                cuts.push(e);
+            }
+        }
+        for &(s, e, _) in matches {
+            let s = s.min(text_len);
+            let e = e.min(text_len);
+            if s < e {
+                cuts.push(s);
+                cuts.push(e);
+            }
+        }
+        if cuts.is_empty() {
+            return Vec::new();
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+
+        let mut out = Vec::with_capacity(cuts.len());
+        for w in cuts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if a >= b {
+                continue;
+            }
+            let fg = syntax_spans
+                .iter()
+                .find(|&&(c, s, e)| c != default_color && s <= a && b <= e)
+                .map(|&(c, _, _)| Hsla::from(rgba(c)));
+            let bg = matches
+                .iter()
+                .find(|&&(s, e, _)| s <= a && b <= e)
+                .map(|&(_, _, gidx)| {
+                    Hsla::from(rgba(if gidx == current_match {
+                        active_match_bg
+                    } else {
+                        match_bg
+                    }))
+                });
+            if fg.is_some() || bg.is_some() {
+                out.push((
+                    a..b,
+                    HighlightStyle {
+                        color: fg,
+                        background_color: bg,
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn render_global_search(
+        &mut self,
+        root: WeakEntity<RootView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        const ICON_CHEVRON_DOWN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="m6 9l6 6l6-6"/></svg>"#;
+        const ICON_CHEVRON_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="m9 6l6 6l-6 6"/></svg>"#;
+        const ICON_EXPAND_UP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M12 19V5m0 0l-4 4m4-4l4 4"/></svg>"#;
+        const ICON_EXPAND_DOWN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M12 5v14m0 0l-4-4m4 4l4-4"/></svg>"#;
+
+        let t = *crate::theme::active(cx);
+        let is_dark = crate::theme::mode(cx) == ThemeMode::Dark;
+        let viewport_h = Self::viewport_h(window);
+        let (left_occ, right_occ) = self.dock_occupancy();
+        let col_w = (window.viewport_size().width.as_f32() - left_occ - right_occ).max(0.0);
+
+        let Some(gs) = self.active_global_search() else {
+            return div()
+                .ml(px(left_occ))
+                .w(px(col_w))
+                .h_full()
+                .bg(rgba(t.bg_canvas))
+                .into_any_element();
+        };
+
+        // Blank canvas waiting for search input when query is empty.
+        if gs.query.is_empty() {
+            return div()
+                .id("global-search-empty")
+                .ml(px(left_occ))
+                .w(px(col_w))
+                .h_full()
+                .bg(rgba(t.bg_canvas))
+                .into_any_element();
+        }
+
+        if gs.regex_error || gs.rows.is_empty() {
+            let msg = if gs.regex_error {
+                "Invalid regular expression"
+            } else {
+                "No matches found in open tabs"
+            };
+            return div()
+                .id("global-search-no-results")
+                .ml(px(left_occ))
+                .w(px(col_w))
+                .h_full()
+                .bg(rgba(t.bg_canvas))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(WEIGHT_MEDIUM)
+                        .text_color(rgba(if gs.regex_error { t.error } else { t.text_muted }))
+                        .child(msg),
+                )
+                .into_any_element();
+        }
+
+        let scroll_y = gs.scroll_y;
+        let total_height = gs.total_height;
+        let current_match = gs.current_match;
+        let vis = gs.visible_row_range(viewport_h);
+        let match_bg = t.selection;
+        let active_match_bg = with_alpha(t.accent, if is_dark { 0.36 } else { 0.26 });
+        let syntax_on = self.syntax_highlighting;
+
+        let mut visible_elements: Vec<gpui::AnyElement> = Vec::with_capacity(vis.len());
+
+        for row_idx in vis {
+            let y = gs.row_y[row_idx] - scroll_y;
+            let row = &gs.rows[row_idx];
+            match row {
+                GlobalSearchRow::FileHeader {
+                    tab_id,
+                    title,
+                    dir,
+                    match_count,
+                    collapsed,
+                    ..
+                } => {
+                    let tid = *tab_id;
+                    let r_toggle = root.clone();
+                    let r_open = root.clone();
+                    let chevron = if *collapsed {
+                        ICON_CHEVRON_RIGHT
+                    } else {
+                        ICON_CHEVRON_DOWN
+                    };
+                    let header = div()
+                        .id(format!("gs-hdr-{row_idx}"))
+                        .absolute()
+                        .left(px(0.))
+                        .right(px(0.))
+                        .top(px(y))
+                        .h(px(GS_HEADER_H))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .id(format!("gs-hdr-bar-{row_idx}"))
+                                .w_full()
+                                .h(px(28.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .bg(rgba(t.bg_sunken))
+                                .border_1()
+                                .border_color(rgba(t.border_subtle))
+                                .hover(|s| {
+                                    s.bg(rgba(t.bg_hover))
+                                        .border_color(rgba(t.border_color))
+                                })
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    let _ = r_toggle.update(cx, |root, cx| {
+                                        root.global_search_toggle_collapse_file(tid, cx);
+                                    });
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    svg()
+                                        .data(chevron)
+                                        .w(px(12.))
+                                        .h(px(12.))
+                                        .flex_shrink_0()
+                                        .text_color(rgba(t.text_muted)),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(WEIGHT_MEDIUM)
+                                        .text_color(rgba(t.text_primary))
+                                        .whitespace_nowrap()
+                                        .child(title.clone()),
+                                )
+                                .when(!dir.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgba(t.text_muted))
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .child(dir.clone()),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgba(t.text_faint))
+                                        .whitespace_nowrap()
+                                        .child(format!("{match_count}")),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .id(format!("gs-open-{row_idx}"))
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .hover(|s| s.bg(rgba(t.bg_active)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                            let _ = r_open.update(cx, |root, cx| {
+                                                root.activate_tab(tid, cx);
+                                                window.focus(&root.focus, cx);
+                                                cx.notify();
+                                            });
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(WEIGHT_MEDIUM)
+                                                .text_color(rgba(t.text_secondary))
+                                                .child("Open File"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgba(t.text_faint))
+                                                .child("Alt+Enter"),
+                                        ),
+                                ),
+                        )
+                        .into_any_element();
+                    visible_elements.push(header);
+                }
+                GlobalSearchRow::TextLine {
+                    excerpt_idx,
+                    tab_id,
+                    line_idx,
+                    byte_offset,
+                    text,
+                    matches,
+                    is_first,
+                    is_last,
+                    can_expand_up,
+                    can_expand_down,
+                    is_code,
+                    ext,
+                    ..
+                } => {
+                    let tid = *tab_id;
+                    let ex_idx = *excerpt_idx;
+                    let jump_start = matches
+                        .first()
+                        .map(|&(cs, _, _)| byte_offset + cs)
+                        .unwrap_or(*byte_offset);
+                    let jump_end = matches
+                        .first()
+                        .map(|&(_, ce, _)| byte_offset + ce)
+                        .unwrap_or(*byte_offset);
+                    let r_jump = root.clone();
+                    let r_exp_up = root.clone();
+                    let r_exp_dn = root.clone();
+
+                    let syntax_spans = if *is_code && syntax_on && !text.is_empty() {
+                        highlight_line_spans(text, ext, is_dark, t.text_primary)
+                    } else {
+                        Vec::new()
+                    };
+                    let highlights = Self::merge_syntax_and_match_highlights(
+                        text.len(),
+                        t.text_primary,
+                        &syntax_spans,
+                        matches,
+                        current_match,
+                        match_bg,
+                        active_match_bg,
+                    );
+                    let styled = StyledText::new(text.clone()).with_highlights(highlights);
+                    let has_active_match = matches.iter().any(|&(_, _, g)| g == current_match);
+
+                    let gutter_action: gpui::AnyElement = if *is_first && *can_expand_up {
+                        div()
+                            .id(format!("gs-exp-up-{row_idx}"))
+                            .w(px(14.))
+                            .h(px(14.))
+                            .rounded(px(3.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(t.bg_hover)))
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                let _ = r_exp_up.update(cx, |root, cx| {
+                                    root.global_search_expand_excerpt(tid, ex_idx, true, window, cx);
+                                });
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                svg()
+                                    .data(ICON_EXPAND_UP)
+                                    .w(px(11.))
+                                    .h(px(11.))
+                                    .text_color(rgba(t.text_faint)),
+                            )
+                            .into_any_element()
+                    } else if *is_last && *can_expand_down {
+                        div()
+                            .id(format!("gs-exp-dn-{row_idx}"))
+                            .w(px(14.))
+                            .h(px(14.))
+                            .rounded(px(3.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(t.bg_hover)))
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                let _ = r_exp_dn.update(cx, |root, cx| {
+                                    root.global_search_expand_excerpt(
+                                        tid, ex_idx, false, window, cx,
+                                    );
+                                });
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                svg()
+                                    .data(ICON_EXPAND_DOWN)
+                                    .w(px(11.))
+                                    .h(px(11.))
+                                    .text_color(rgba(t.text_faint)),
+                            )
+                            .into_any_element()
+                    } else {
+                        div().w(px(14.)).h(px(14.)).into_any_element()
+                    };
+
+                    let line_el = div()
+                        .id(format!("gs-line-{row_idx}"))
+                        .absolute()
+                        .left(px(0.))
+                        .right(px(0.))
+                        .top(px(y))
+                        .h(px(GS_LINE_H))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .cursor_pointer()
+                        .bg(rgba(if has_active_match {
+                            with_alpha(t.bg_hover, 0.55)
+                        } else {
+                            0x00000000
+                        }))
+                        .hover(|s| s.bg(rgba(with_alpha(t.bg_hover, 0.5))))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            let _ = r_jump.update(cx, |root, cx| {
+                                root.global_search_jump_to_match(
+                                    tid, jump_start, jump_end, None, window, cx,
+                                );
+                            });
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .w(px(68.))
+                                .flex_shrink_0()
+                                .pl(px(10.))
+                                .pr(px(12.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(gutter_action)
+                                .child(
+                                    div()
+                                        .font_family(crate::theme::FONT_MONO)
+                                        .text_xs()
+                                        .text_color(rgba(t.text_faint))
+                                        .child(format!("{}", line_idx + 1)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .pr(px(16.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .font_family(if *is_code {
+                                    crate::theme::FONT_MONO
+                                } else {
+                                    crate::theme::FONT_TEXT
+                                })
+                                .text_size(px(13.))
+                                .text_color(rgba(t.text_primary))
+                                .child(styled),
+                        )
+                        .into_any_element();
+                    visible_elements.push(line_el);
+                }
+                GlobalSearchRow::ExcerptDivider => {
+                    visible_elements.push(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .right(px(0.))
+                            .top(px(y))
+                            .h(px(GS_DIVIDER_H))
+                            .flex()
+                            .items_center()
+                            .child(div().w_full().h(px(1.)).bg(rgba(t.border_subtle)))
+                            .into_any_element(),
+                    );
+                }
+                GlobalSearchRow::PdfLine {
+                    tab_id,
+                    display_page,
+                    snippet,
+                    matches,
+                    ..
+                } => {
+                    let tid = *tab_id;
+                    let page = *display_page;
+                    let r_jump = root.clone();
+                    let highlights = Self::merge_syntax_and_match_highlights(
+                        snippet.len(),
+                        t.text_primary,
+                        &[],
+                        matches,
+                        current_match,
+                        match_bg,
+                        active_match_bg,
+                    );
+                    let styled = StyledText::new(snippet.clone()).with_highlights(highlights);
+                    let has_active_match = matches.iter().any(|&(_, _, g)| g == current_match);
+                    visible_elements.push(
+                        div()
+                            .id(format!("gs-pdf-{row_idx}"))
+                            .absolute()
+                            .left(px(0.))
+                            .right(px(0.))
+                            .top(px(y))
+                            .h(px(GS_PDF_LINE_H))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .cursor_pointer()
+                            .bg(rgba(if has_active_match {
+                                with_alpha(t.bg_hover, 0.55)
+                            } else {
+                                0x00000000
+                            }))
+                            .hover(|s| s.bg(rgba(with_alpha(t.bg_hover, 0.5))))
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                let _ = r_jump.update(cx, |root, cx| {
+                                    root.global_search_jump_to_match(
+                                        tid,
+                                        0,
+                                        0,
+                                        Some(page),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .w(px(68.))
+                                    .flex_shrink_0()
+                                    .pr(px(12.))
+                                    .flex()
+                                    .justify_end()
+                                    .font_family(crate::theme::FONT_MONO)
+                                    .text_xs()
+                                    .text_color(rgba(t.text_faint))
+                                    .child(format!("p.{}", page + 1)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .pr(px(16.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .font_family(crate::theme::FONT_TEXT)
+                                    .text_size(px(13.))
+                                    .text_color(rgba(t.text_primary))
+                                    .child(styled),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                GlobalSearchRow::FileSpacer => {}
+            }
+        }
+
+        // Thin scrollbar thumb when results exceed the viewport height.
+        let scrollbar = (total_height > viewport_h + 1.0).then(|| {
+            let track_h = viewport_h.max(1.0);
+            let thumb_h = ((track_h / total_height) * track_h).clamp(28.0, track_h);
+            let max_scroll = (total_height - track_h).max(1.0);
+            let thumb_top = (scroll_y / max_scroll) * (track_h - thumb_h);
+            div()
+                .absolute()
+                .right(px(3.))
+                .top(px(thumb_top))
+                .w(px(6.))
+                .h(px(thumb_h))
+                .rounded(px(3.))
+                .bg(rgba(with_alpha(t.text_faint, 0.45)))
+        });
+
+        let root_wheel = root.clone();
+        div()
+            .id("global-search-viewport")
+            .relative()
+            .ml(px(left_occ))
+            .w(px(col_w))
+            .h_full()
+            .overflow_hidden()
+            .bg(rgba(t.bg_canvas))
+            .on_scroll_wheel(move |ev: &ScrollWheelEvent, _, cx| {
+                let dy = match ev.delta {
+                    ScrollDelta::Pixels(p) => p.y.as_f32(),
+                    ScrollDelta::Lines(p) => p.y * 44.0,
+                };
+                let _ = root_wheel.update(cx, |root, cx| {
+                    root.scroll_global_search(dy, viewport_h, cx);
+                });
+                cx.stop_propagation();
+            })
+            .children(visible_elements)
+            .when_some(scrollbar, |el, bar| el.child(bar))
+            .into_any_element()
+    }
+
     fn render_preview(
         &mut self,
         root: WeakEntity<RootView>,
@@ -3972,6 +5536,9 @@ impl RootView {
             .unwrap_or((None, String::new(), None));
         if title == "Welcome" {
             return self.render_welcome(root, cx);
+        }
+        if image_path.is_none() && title == "Global Search" {
+            return self.render_global_search(root, window, cx);
         }
         if viewer_kind(image_path.as_deref()) == ViewerKind::Image {
             let Some(path) = image_path.as_deref() else {
@@ -4022,7 +5589,8 @@ impl RootView {
         let has_selection = ed.is_some_and(|e| e.selection_range().is_some());
         let caret_visible_now = self.caret_visible();
         self.last_caret_visible = caret_visible_now;
-        let show_caret = caret_visible_now && !has_selection;
+        let show_caret =
+            caret_visible_now && !has_selection && !(self.search_open && self.search_focused.is_some());
 
         let left_total_rows = match (&wrap_cache, ed) {
             (Some(wrap), _) => wrap.rows.len().max(1),
@@ -4983,23 +6551,28 @@ impl Render for RootView {
                         .await;
                     let alive = weak
                         .update(cx, |root, cx| {
-                            let is_text_tab = root.tabs.get(root.active_tab).is_some_and(|tab| {
-                                tab.title != "Welcome"
-                                    && matches!(
-                                        viewer_kind(tab.path.as_deref()),
-                                        ViewerKind::Text | ViewerKind::Svg | ViewerKind::Csv
-                                    )
-                            });
-                            if !is_text_tab {
-                                return;
-                            }
-                            let has_sel = root
-                                .tabs
-                                .get(root.active_tab)
-                                .and_then(|tab| root.editors.get(&tab.id))
-                                .is_some_and(|ed| ed.selection_range().is_some());
-                            if has_sel {
-                                return;
+                            let search_active =
+                                (root.search_open && root.search_focused.is_some())
+                                    || root.active_global_search().is_some_and(|gs| gs.is_focused());
+                            if !search_active {
+                                let is_text_tab = root.tabs.get(root.active_tab).is_some_and(|tab| {
+                                    !tab.is_special()
+                                        && matches!(
+                                            viewer_kind(tab.path.as_deref()),
+                                            ViewerKind::Text | ViewerKind::Svg | ViewerKind::Csv
+                                        )
+                                });
+                                if !is_text_tab {
+                                    return;
+                                }
+                                let has_sel = root
+                                    .tabs
+                                    .get(root.active_tab)
+                                    .and_then(|tab| root.editors.get(&tab.id))
+                                    .is_some_and(|ed| ed.selection_range().is_some());
+                                if has_sel {
+                                    return;
+                                }
                             }
                             let visible = root.caret_visible();
                             if visible != root.last_caret_visible {
@@ -5026,7 +6599,7 @@ impl Render for RootView {
             .tabs
             .get(self.active_tab)
             .filter(|tab| {
-                tab.title != "Welcome"
+                !tab.is_special()
                     && matches!(
                         viewer_kind(tab.path.as_deref()),
                         ViewerKind::Text | ViewerKind::Svg | ViewerKind::Csv
@@ -5412,6 +6985,10 @@ impl Render for RootView {
                         this.set_ink_popup(None, cx);
                         this.set_md_dropdown(None, cx);
                         this.set_pdf_color_popup(false, cx);
+                        if this.search_focused.is_some() {
+                            this.search_focused = None;
+                            cx.notify();
+                        }
                     }))
                     .child(
                         div()

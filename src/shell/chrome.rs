@@ -1102,11 +1102,17 @@ impl gpui::RenderOnce for TabBar {
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .pl(px(if is_pinned { 8.0 } else { FOLDER_PADDING_X }))
+                                            .pl(px(if is_pinned || tab.is_global_search() {
+                                                8.0
+                                            } else {
+                                                FOLDER_PADDING_X
+                                            }))
                                             // Keep the title clear of the close control and
                                             // give both sides enough breathing room.
                                             .pr(px(28.))
-                                            .when(is_pinned, |el| el.gap(px(4.)))
+                                            .when(is_pinned || tab.is_global_search(), |el| {
+                                                el.gap(px(5.))
+                                            })
                                             .on_hover({
                                                 let root = self.root.clone();
                                                 move |hovered, _, cx| {
@@ -1210,6 +1216,16 @@ impl gpui::RenderOnce for TabBar {
                                                     );
                                                 }
                                                 el.child(pin_wrap)
+                                            })
+                                            .when(tab.is_global_search(), |el| {
+                                                el.child(
+                                                    svg()
+                                                        .data(TAB_GLOBAL_SEARCH_ICON)
+                                                        .w(px(14.))
+                                                        .h(px(14.))
+                                                        .flex_shrink_0()
+                                                        .text_color(rgba(t.text_faint)),
+                                                )
                                             })
                                             .child(
                                                 div()
@@ -1644,9 +1660,554 @@ const TOOLBAR_ICON_PDF_COLORS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/sv
 	</g>
 </svg>"#;
 
+const TAB_GLOBAL_SEARCH_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="currentColor" fill-opacity=".25" fill-rule="evenodd" d="M10.38 3.25 A7.13 7.13 0 1 0 10.38 17.51 A7.13 7.13 0 0 0 10.38 3.25 Z" class="secondary" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" class="primary">
+		<path d="M10.38 3.25 A7.13 7.13 0 1 0 10.38 17.51 A7.13 7.13 0 0 0 10.38 3.25 Z" />
+		<path d="M15.56 15.56 L 21.18 21.18" />
+	</g>
+</svg>"#;
+
+const SEARCH_ICON_COLLAPSE_ALL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M7 15l5-5l5 5M7 9l5-5l5 5"/></svg>"#;
+const SEARCH_ICON_EXPAND_ALL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M7 9l5 5l5-5M7 15l5 5l5-5"/></svg>"#;
+
+// Placeholder icons for the expandable Ctrl+F search bar controls.
+const SEARCH_ICON_CASE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M3 17l4.5-10L12 17M4.5 14h6m4.5 1.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0m5-3.5v6"/></svg>"#;
+const SEARCH_ICON_WORD: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M4 16v2h16v-2M7 13l2-7l2 7m-3.4-2h2.8m3.6 2V6h2.5a1.5 1.5 0 0 1 0 3H14h3a1.5 1.5 0 0 1 0 3h-3"/></svg>"#;
+const SEARCH_ICON_REGEX: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M6 17h.01M15 5v10m-4.33-7.5l8.66 5m0-5l-8.66 5"/></svg>"#;
+const SEARCH_ICON_REPLACE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M4 7h12m0 0l-3-3m3 3l-3 3m7 7H8m0 0l3-3m-3 3l3 3"/></svg>"#;
+const SEARCH_ICON_SELECTION: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M4 6h16M4 12h10M4 18h14"/></svg>"#;
+const SEARCH_ICON_SELECT_ALL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M5 5h4v4H5zm10 0h4v4h-4zM5 15h4v4H5zm10 0h4v4h-4z"/></svg>"#;
+const SEARCH_ICON_PREV: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M15 18l-6-6l6-6"/></svg>"#;
+const SEARCH_ICON_NEXT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M9 18l6-6l-6-6"/></svg>"#;
+
 #[derive(IntoElement)]
 pub struct Toolbar {
     pub root: WeakEntity<RootView>,
+}
+
+#[inline(never)]
+fn render_global_search_toolbar(
+    root: WeakEntity<RootView>,
+    t: crate::theme::Theme,
+    left_occ: f32,
+    content_w: f32,
+    tooltip_display: Option<&'static str>,
+    tooltip_progress: f32,
+    cx: &mut App,
+) -> AnyElement {
+    let show_tooltip = |id: &'static str, label: &'static str, shortcut: Option<&'static str>| {
+        (tooltip_display == Some(id) && tooltip_progress > 0.005)
+            .then(|| render_anchored_tooltip(label, shortcut, tooltip_progress, &t))
+    };
+
+    let (
+        gs_query,
+        gs_replace,
+        gs_replace_open,
+        gs_focused_field,
+        gs_case,
+        gs_word,
+        gs_regex,
+        gs_total,
+        gs_current,
+        gs_all_collapsed,
+        caret_visible,
+    ) = root
+        .upgrade()
+        .map(|r| {
+            let s = r.read(cx);
+            let caret = s.caret_visible();
+            if let Some(gs) = s.active_global_search() {
+                (
+                    gs.query.clone(),
+                    gs.replace.clone(),
+                    gs.replace_open,
+                    gs.focused_field,
+                    gs.opts.case_sensitive,
+                    gs.opts.whole_word,
+                    gs.opts.use_regex,
+                    gs.total_matches(),
+                    gs.current_match,
+                    gs.all_collapsed(),
+                    caret,
+                )
+            } else {
+                (
+                    String::new(),
+                    String::new(),
+                    false,
+                    Some(0),
+                    false,
+                    false,
+                    false,
+                    0,
+                    0,
+                    false,
+                    caret,
+                )
+            }
+        })
+        .unwrap_or((
+            String::new(),
+            String::new(),
+            false,
+            Some(0),
+            false,
+            false,
+            false,
+            0,
+            0,
+            false,
+            true,
+        ));
+
+    let gs_btn = |id: &'static str,
+                  icon: &'static [u8],
+                  label: &'static str,
+                  shortcut: Option<&'static str>,
+                  size_px: f32,
+                  icon_px: f32,
+                  active: bool,
+                  on_click: Box<
+                      dyn Fn(&mut RootView, &mut Window, &mut gpui::Context<RootView>),
+                  >| {
+        let r_hover = root.clone();
+        let r_click = root.clone();
+        let btn = div()
+            .id(id)
+            .w(px(size_px))
+            .h(px(size_px))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .bg(rgba(if active { t.accent_subtle } else { 0x00000000 }))
+            .when(!active, |d| d.hover(|s| s.bg(rgba(t.bg_hover))))
+            .on_hover(move |hovered, _, cx| {
+                let _ = r_hover.update(cx, |root, cx| {
+                    if *hovered {
+                        root.set_toolbar_tooltip_hover(Some(id), cx);
+                    } else {
+                        root.clear_toolbar_tooltip_hover(id, cx);
+                    }
+                });
+            })
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                let _ = r_click.update(cx, |root, cx| {
+                    root.dismiss_toolbar_tooltip(id, cx);
+                    on_click(root, window, cx);
+                });
+                cx.stop_propagation();
+            })
+            .child(
+                svg()
+                    .data(icon)
+                    .w(px(icon_px))
+                    .h(px(icon_px))
+                    .text_color(rgba(if active {
+                        t.accent
+                    } else {
+                        t.text_secondary
+                    })),
+            );
+        let mut wrap = div().relative().flex_shrink_0().child(btn);
+        if let Some(tip) = show_tooltip(id, label, shortcut) {
+            wrap = wrap.child(tip);
+        }
+        wrap
+    };
+
+    let caret_color = if caret_visible {
+        t.text_primary
+    } else {
+        0x00000000
+    };
+    let query_empty = gs_query.is_empty();
+    let match_label = if query_empty {
+        String::new()
+    } else if gs_total == 0 {
+        "0/0".to_string()
+    } else {
+        format!("{}/{}", gs_current + 1, gs_total)
+    };
+
+    let gs_find_focused = gs_focused_field == Some(0);
+    let gs_rep_focused = gs_focused_field == Some(1);
+    let r_focus = root.clone();
+    let r_bar_hover = root.clone();
+    let gs_input = div()
+        .id("global-search-input")
+        .flex_1()
+        .min_w(px(120.))
+        .h(px(26.))
+        .pl(px(8.))
+        .pr(px(3.))
+        .rounded(px(7.))
+        .bg(rgba(t.bg_canvas))
+        .border_1()
+        .border_color(rgba(t.border_subtle))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.))
+        .cursor_text()
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            let _ = r_focus.update(cx, |root, cx| {
+                if let Some(gs) = root.active_global_search_mut() {
+                    gs.focused_field = Some(0);
+                }
+                root.reset_caret_blink();
+                window.focus(&root.focus, cx);
+                cx.notify();
+            });
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_sm()
+                .font_weight(WEIGHT_MEDIUM)
+                .text_color(rgba(if query_empty {
+                    t.text_faint
+                } else {
+                    t.text_primary
+                }))
+                .when(gs_find_focused && query_empty, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .w(px(1.5))
+                            .h(px(14.))
+                            .bg(rgba(caret_color)),
+                    )
+                })
+                .child(if query_empty {
+                    "Search open tabs…".to_string()
+                } else {
+                    gs_query
+                })
+                .when(gs_find_focused && !query_empty, |el| {
+                    el.child(
+                        div()
+                            .w(px(1.5))
+                            .h(px(14.))
+                            .ml(px(0.5))
+                            .bg(rgba(caret_color)),
+                    )
+                }),
+        )
+        .child(gs_btn(
+            "gs-opt-case",
+            SEARCH_ICON_CASE,
+            "Match Case",
+            None,
+            20.0,
+            14.0,
+            gs_case,
+            Box::new(|r, w, cx| r.global_search_toggle_case(w, cx)),
+        ))
+        .child(gs_btn(
+            "gs-opt-word",
+            SEARCH_ICON_WORD,
+            "Match Whole Word",
+            None,
+            20.0,
+            14.0,
+            gs_word,
+            Box::new(|r, w, cx| r.global_search_toggle_word(w, cx)),
+        ))
+        .child(gs_btn(
+            "gs-opt-regex",
+            SEARCH_ICON_REGEX,
+            "Use Regular Expression",
+            None,
+            20.0,
+            14.0,
+            gs_regex,
+            Box::new(|r, w, cx| r.global_search_toggle_regex(w, cx)),
+        ));
+
+    let gs_controls = div()
+        .w(px(236.))
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .child(gs_btn(
+            "gs-toggle-replace",
+            SEARCH_ICON_REPLACE,
+            "Toggle Replace",
+            None,
+            24.0,
+            15.0,
+            gs_replace_open,
+            Box::new(|r, _, cx| r.global_search_toggle_replace(cx)),
+        ))
+        .child(gs_btn(
+            "gs-collapse-all",
+            if gs_all_collapsed {
+                SEARCH_ICON_EXPAND_ALL
+            } else {
+                SEARCH_ICON_COLLAPSE_ALL
+            },
+            if gs_all_collapsed {
+                "Expand All Files"
+            } else {
+                "Collapse All Files"
+            },
+            None,
+            24.0,
+            15.0,
+            false,
+            Box::new(|r, _, cx| r.global_search_toggle_collapse_all(cx)),
+        ))
+        .child(tab_divider(t.border_subtle))
+        .child(gs_btn(
+            "gs-prev-match",
+            SEARCH_ICON_PREV,
+            "Previous Match",
+            Some("Shift Enter"),
+            24.0,
+            15.0,
+            false,
+            Box::new(|r, w, cx| {
+                let vh = w.viewport_size().height.as_f32()
+                    - TOP_BAR_HEIGHT
+                    - TOOLBAR_HEIGHT
+                    - BOTTOM_BAR_HEIGHT;
+                r.global_search_prev(vh, cx);
+            }),
+        ))
+        .child(gs_btn(
+            "gs-next-match",
+            SEARCH_ICON_NEXT,
+            "Next Match",
+            Some("Enter"),
+            24.0,
+            15.0,
+            false,
+            Box::new(|r, w, cx| {
+                let vh = w.viewport_size().height.as_f32()
+                    - TOP_BAR_HEIGHT
+                    - TOOLBAR_HEIGHT
+                    - BOTTOM_BAR_HEIGHT;
+                r.global_search_next(vh, cx);
+            }),
+        ))
+        .child(
+            div()
+                .min_w(px(36.))
+                .px(px(4.))
+                .text_xs()
+                .font_weight(WEIGHT_MEDIUM)
+                .text_color(rgba(if gs_total == 0 && !query_empty {
+                    t.error
+                } else {
+                    t.text_muted
+                }))
+                .whitespace_nowrap()
+                .child(match_label),
+        );
+
+    const GS_REPLACE_ROW_H: f32 = 28.0;
+    let total_h = TOOLBAR_HEIGHT + if gs_replace_open { GS_REPLACE_ROW_H } else { 0.0 };
+
+    let mut outer = div()
+        .id("toolbar")
+        .relative()
+        .ml(px(left_occ))
+        .w(px(content_w))
+        .h(px(total_h))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .bg(rgba(t.bg_canvas))
+        .border_b_1()
+        .border_color(rgba(t.border_subtle))
+        .on_hover(move |hovered, _, cx| {
+            if !*hovered {
+                let _ = r_bar_hover.update(cx, |root, cx| {
+                    root.cool_toolbar_tooltip(cx);
+                });
+            }
+        })
+        .child(
+            div()
+                .w_full()
+                .h(px(TOOLBAR_HEIGHT))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .px(px(8.))
+                .child(gs_input)
+                .child(gs_controls),
+        );
+
+    if gs_replace_open {
+        let r_focus_rep = root.clone();
+        let r_rep_one = root.clone();
+        let r_rep_all = root.clone();
+        let rep_empty = gs_replace.is_empty();
+        outer = outer.child(
+            div()
+                .w_full()
+                .h(px(GS_REPLACE_ROW_H))
+                .px(px(8.))
+                .pb(px(4.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .id("global-replace-input")
+                        .flex_1()
+                        .min_w(px(120.))
+                        .h(px(24.))
+                        .px(px(8.))
+                        .rounded(px(7.))
+                        .bg(rgba(t.bg_canvas))
+                        .border_1()
+                        .border_color(rgba(t.border_subtle))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .cursor_text()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            let _ = r_focus_rep.update(cx, |root, cx| {
+                                if let Some(gs) = root.active_global_search_mut() {
+                                    gs.focused_field = Some(1);
+                                }
+                                root.reset_caret_blink();
+                                window.focus(&root.focus, cx);
+                                cx.notify();
+                            });
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_sm()
+                                .font_weight(WEIGHT_MEDIUM)
+                                .text_color(rgba(if rep_empty {
+                                    t.text_faint
+                                } else {
+                                    t.text_primary
+                                }))
+                                .when(gs_rep_focused && rep_empty, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(0.))
+                                            .w(px(1.5))
+                                            .h(px(13.))
+                                            .bg(rgba(caret_color)),
+                                    )
+                                })
+                                .child(if rep_empty {
+                                    "Replace…".to_string()
+                                } else {
+                                    gs_replace
+                                })
+                                .when(gs_rep_focused && !rep_empty, |el| {
+                                    el.child(
+                                        div()
+                                            .w(px(1.5))
+                                            .h(px(13.))
+                                            .ml(px(0.5))
+                                            .bg(rgba(caret_color)),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(236.))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id("gs-replace-one")
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgba(t.border_subtle))
+                                .bg(rgba(t.bg_canvas))
+                                .hover(|s| {
+                                    s.bg(rgba(t.bg_hover))
+                                        .border_color(rgba(t.border_color))
+                                })
+                                .flex()
+                                .items_center()
+                                .text_xs()
+                                .font_weight(WEIGHT_MEDIUM)
+                                .text_color(rgba(t.text_primary))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    let _ = r_rep_one.update(cx, |root, cx| {
+                                        root.global_search_replace_current(window, cx);
+                                    });
+                                    cx.stop_propagation();
+                                })
+                                .child("Replace"),
+                        )
+                        .child(
+                            div()
+                                .id("gs-replace-all")
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgba(t.border_subtle))
+                                .bg(rgba(t.bg_canvas))
+                                .hover(|s| {
+                                    s.bg(rgba(t.bg_hover))
+                                        .border_color(rgba(t.border_color))
+                                })
+                                .flex()
+                                .items_center()
+                                .text_xs()
+                                .font_weight(WEIGHT_MEDIUM)
+                                .text_color(rgba(t.text_primary))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    let _ = r_rep_all.update(cx, |root, cx| {
+                                        root.global_search_replace_all(window, cx);
+                                    });
+                                    cx.stop_propagation();
+                                })
+                                .child("Replace All"),
+                        ),
+                ),
+        );
+    }
+
+    outer.into_any_element()
 }
 
 impl gpui::RenderOnce for Toolbar {
@@ -1657,6 +2218,10 @@ impl gpui::RenderOnce for Toolbar {
         let is_markdown = root_upgrade.as_ref().map(|r| r.read(cx).active_is_markdown()).unwrap_or(false);
         let is_svg = root_upgrade.as_ref().map(|r| r.read(cx).active_is_svg()).unwrap_or(false);
         let is_pdf = root_upgrade.as_ref().map(|r| r.read(cx).active_is_pdf()).unwrap_or(false);
+        let is_global_search = root_upgrade
+            .as_ref()
+            .map(|r| r.read(cx).active_is_global_search())
+            .unwrap_or(false);
         let (pdf_color_preset, pdf_color_open, pdf_color_progress) = root_upgrade
             .as_ref()
             .map(|r| {
@@ -1701,6 +2266,21 @@ impl gpui::RenderOnce for Toolbar {
         };
 
         let root = self.root.clone();
+
+        // Dedicated single-row Global Search toolbar: literally just the search bar
+        // and its compact match/collapse controls.
+        if is_global_search {
+            return render_global_search_toolbar(
+                root,
+                t,
+                left_occ,
+                content_w,
+                tooltip_display,
+                tooltip_progress,
+                cx,
+            );
+        }
+
         let tool_button = |root: WeakEntity<RootView>,
                            id: &'static str,
                            index: usize,
@@ -1816,11 +2396,9 @@ impl gpui::RenderOnce for Toolbar {
 
         let root_bar_hover = self.root.clone();
         let mut bar = div()
-            .id("toolbar")
             .relative()
             .window_control_area(WindowControlArea::Drag)
-            .ml(px(left_occ))
-            .w(px(content_w))
+            .w_full()
             .h(px(TOOLBAR_HEIGHT))
             .flex_shrink_0()
             .flex()
@@ -1828,17 +2406,7 @@ impl gpui::RenderOnce for Toolbar {
             .items_center()
             .justify_center()
             .gap(px(4.))
-            .px(px(8.))
-            .bg(rgba(t.bg_canvas))
-            .border_b_1()
-            .border_color(rgba(t.border_subtle))
-            .on_hover(move |hovered, _, cx| {
-                if !*hovered {
-                    let _ = root_bar_hover.update(cx, |root, cx| {
-                        root.cool_toolbar_tooltip(cx);
-                    });
-                }
-            });
+            .px(px(8.));
 
         if is_image {
             // Cursor (0)
@@ -2736,7 +3304,511 @@ impl gpui::RenderOnce for Toolbar {
 
         // (shapes dropdown is now anchored to the shapes button above)
 
-        bar.into_any_element()
+        let (
+            search_progress,
+            search_query,
+            search_replace,
+            search_replace_open,
+            search_focused,
+            search_case,
+            search_word,
+            search_regex,
+            search_in_sel,
+            search_count,
+            search_current,
+            _search_regex_err,
+            caret_visible,
+        ) = root_upgrade
+            .as_ref()
+            .map(|r| {
+                let s = r.read(cx);
+                (
+                    s.search_progress,
+                    s.search_query.clone(),
+                    s.search_replace.clone(),
+                    s.search_replace_open,
+                    s.search_focused,
+                    s.search_case_sensitive,
+                    s.search_whole_word,
+                    s.search_regex,
+                    s.search_in_selection,
+                    s.search_match_count(),
+                    s.search_current,
+                    s.search_regex_error,
+                    s.caret_visible(),
+                )
+            })
+            .unwrap_or((
+                0.0,
+                String::new(),
+                String::new(),
+                false,
+                None,
+                false,
+                false,
+                false,
+                false,
+                0,
+                0,
+                false,
+                true,
+            ));
+
+        const SEARCH_ROW_H: f32 = 30.0;
+        const REPLACE_ROW_H: f32 = 28.0;
+        let target_extra = SEARCH_ROW_H + if search_replace_open { REPLACE_ROW_H } else { 0.0 };
+        let extra_h = target_extra * search_progress.clamp(0.0, 1.0);
+
+        let mut outer = div()
+            .id("toolbar")
+            .relative()
+            .ml(px(left_occ))
+            .w(px(content_w))
+            .h(px(TOOLBAR_HEIGHT + extra_h))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(rgba(t.bg_canvas))
+            .border_b_1()
+            .border_color(rgba(t.border_subtle))
+            .on_hover(move |hovered, _, cx| {
+                if !*hovered {
+                    let _ = root_bar_hover.update(cx, |root, cx| {
+                        root.cool_toolbar_tooltip(cx);
+                    });
+                }
+            })
+            .child(bar);
+
+        if search_progress > 0.005 {
+            let search_btn = |id: &'static str,
+                              icon: &'static [u8],
+                              label: &'static str,
+                              shortcut: Option<&'static str>,
+                              size_px: f32,
+                              icon_px: f32,
+                              active: bool,
+                              on_click: Box<dyn Fn(&mut RootView, &mut Window, &mut gpui::Context<RootView>)>| {
+                let r_hover = root.clone();
+                let r_click = root.clone();
+                let btn = div()
+                    .id(id)
+                    .w(px(size_px))
+                    .h(px(size_px))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .bg(rgba(if active { t.accent_subtle } else { 0x00000000 }))
+                    .when(!active, |d| d.hover(|s| s.bg(rgba(t.bg_hover))))
+                    .on_hover(move |hovered, _, cx| {
+                        let _ = r_hover.update(cx, |root, cx| {
+                            if *hovered {
+                                root.set_toolbar_tooltip_hover(Some(id), cx);
+                            } else {
+                                root.clear_toolbar_tooltip_hover(id, cx);
+                            }
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        let _ = r_click.update(cx, |root, cx| {
+                            root.dismiss_toolbar_tooltip(id, cx);
+                            on_click(root, window, cx);
+                        });
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        svg()
+                            .data(icon)
+                            .w(px(icon_px))
+                            .h(px(icon_px))
+                            .text_color(rgba(if active {
+                                t.accent
+                            } else {
+                                t.text_secondary
+                            })),
+                    );
+                let mut wrap = div().relative().flex_shrink_0().child(btn);
+                if let Some(tip) = show_tooltip(id, label, shortcut) {
+                    wrap = wrap.child(tip);
+                }
+                wrap
+            };
+
+            let r_focus_find = root.clone();
+            let find_focused = search_focused == Some(0);
+            let match_label = if search_query.is_empty() {
+                String::new()
+            } else if search_count == 0 {
+                "0/0".to_string()
+            } else {
+                format!("{}/{}", search_current + 1, search_count)
+            };
+
+            let search_caret_color = if caret_visible {
+                t.text_primary
+            } else {
+                0x00000000
+            };
+            let search_input = div()
+                .id("toolbar-search-input")
+                .flex_1()
+                .min_w(px(120.))
+                .h(px(26.))
+                .pl(px(8.))
+                .pr(px(3.))
+                .rounded(px(7.))
+                .bg(rgba(t.bg_canvas))
+                .border_1()
+                .border_color(rgba(t.border_subtle))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.))
+                .cursor_text()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    let _ = r_focus_find.update(cx, |root, cx| {
+                        root.search_focused = Some(0);
+                        root.reset_caret_blink();
+                        window.focus(&root.focus, cx);
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_sm()
+                        .font_weight(WEIGHT_MEDIUM)
+                        .text_color(rgba(if search_query.is_empty() {
+                            t.text_faint
+                        } else {
+                            t.text_primary
+                        }))
+                        .when(find_focused && search_query.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left(px(0.))
+                                    .w(px(1.5))
+                                    .h(px(14.))
+                                    .bg(rgba(search_caret_color)),
+                            )
+                        })
+                        .child(if search_query.is_empty() {
+                            "Find…".to_string()
+                        } else {
+                            search_query.clone()
+                        })
+                        .when(find_focused && !search_query.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .w(px(1.5))
+                                    .h(px(14.))
+                                    .ml(px(0.5))
+                                    .bg(rgba(search_caret_color)),
+                            )
+                        }),
+                )
+                // 3 option buttons inside the far right of the search bar:
+                .child(search_btn(
+                    "search-opt-case",
+                    SEARCH_ICON_CASE,
+                    "Match Case",
+                    None,
+                    20.0,
+                    14.0,
+                    search_case,
+                    Box::new(|r, w, cx| r.toggle_search_case(w, cx)),
+                ))
+                .child(search_btn(
+                    "search-opt-word",
+                    SEARCH_ICON_WORD,
+                    "Match Whole Word",
+                    None,
+                    20.0,
+                    14.0,
+                    search_word,
+                    Box::new(|r, w, cx| r.toggle_search_whole_word(w, cx)),
+                ))
+                .child(search_btn(
+                    "search-opt-regex",
+                    SEARCH_ICON_REGEX,
+                    "Use Regular Expression",
+                    None,
+                    20.0,
+                    14.0,
+                    search_regex,
+                    Box::new(|r, w, cx| r.toggle_search_regex(w, cx)),
+                ));
+
+            // Right ~300px control cluster outside the search bar:
+            let right_controls = div()
+                .w(px(292.))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .child(search_btn(
+                    "search-toggle-replace",
+                    SEARCH_ICON_REPLACE,
+                    "Toggle Replace",
+                    None,
+                    24.0,
+                    15.0,
+                    search_replace_open,
+                    Box::new(|r, _, cx| r.toggle_search_replace(cx)),
+                ))
+                .child(search_btn(
+                    "search-toggle-selection",
+                    SEARCH_ICON_SELECTION,
+                    "Search in Selection",
+                    None,
+                    24.0,
+                    15.0,
+                    search_in_sel,
+                    Box::new(|r, w, cx| r.toggle_search_in_selection(w, cx)),
+                ))
+                .child(search_btn(
+                    "search-select-all",
+                    SEARCH_ICON_SELECT_ALL,
+                    "Select All Matches",
+                    None,
+                    24.0,
+                    15.0,
+                    false,
+                    Box::new(|r, w, cx| r.select_all_search_matches(w, cx)),
+                ))
+                .child(tab_divider(t.border_subtle))
+                .child(search_btn(
+                    "search-prev-match",
+                    SEARCH_ICON_PREV,
+                    "Previous Match",
+                    Some("Shift Enter"),
+                    24.0,
+                    15.0,
+                    false,
+                    Box::new(|r, w, cx| r.search_prev(w, cx)),
+                ))
+                .child(search_btn(
+                    "search-next-match",
+                    SEARCH_ICON_NEXT,
+                    "Next Match",
+                    Some("Enter"),
+                    24.0,
+                    15.0,
+                    false,
+                    Box::new(|r, w, cx| r.search_next(w, cx)),
+                ))
+                .child(
+                    div()
+                        .min_w(px(36.))
+                        .px(px(4.))
+                        .text_xs()
+                        .font_weight(WEIGHT_MEDIUM)
+                        .text_color(rgba(if search_count == 0 && !search_query.is_empty() {
+                            t.error
+                        } else {
+                            t.text_muted
+                        }))
+                        .whitespace_nowrap()
+                        .child(match_label),
+                )
+                .child(div().flex_1())
+                .child(search_btn(
+                    "search-close",
+                    TAB_CLOSE_ICON,
+                    "Close",
+                    Some("Esc"),
+                    24.0,
+                    14.0,
+                    false,
+                    Box::new(|r, _, cx| r.close_search(cx)),
+                ));
+
+            let mut search_section = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .opacity(search_progress.clamp(0.0, 1.0))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(SEARCH_ROW_H))
+                        .px(px(8.))
+                        .pb(px(4.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(search_input)
+                        .child(right_controls),
+                );
+
+            if search_replace_open {
+                let r_focus_rep = root.clone();
+                let r_rep_one = root.clone();
+                let r_rep_all = root.clone();
+                let rep_focused = search_focused == Some(1);
+                let rep_empty = search_replace.is_empty();
+                search_section = search_section.child(
+                    div()
+                        .w_full()
+                        .h(px(REPLACE_ROW_H))
+                        .px(px(8.))
+                        .pb(px(4.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("toolbar-replace-input")
+                                .flex_1()
+                                .min_w(px(120.))
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(7.))
+                                .bg(rgba(t.bg_canvas))
+                                .border_1()
+                                .border_color(rgba(t.border_subtle))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .cursor_text()
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    let _ = r_focus_rep.update(cx, |root, cx| {
+                                        root.search_focused = Some(1);
+                                        root.reset_caret_blink();
+                                        window.focus(&root.focus, cx);
+                                        cx.notify();
+                                    });
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_sm()
+                                        .font_weight(WEIGHT_MEDIUM)
+                                        .text_color(rgba(if rep_empty {
+                                            t.text_faint
+                                        } else {
+                                            t.text_primary
+                                        }))
+                                        .when(rep_focused && rep_empty, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .left(px(0.))
+                                                    .w(px(1.5))
+                                                    .h(px(13.))
+                                                    .bg(rgba(search_caret_color)),
+                                            )
+                                        })
+                                        .child(if rep_empty {
+                                            "Replace…".to_string()
+                                        } else {
+                                            search_replace
+                                        })
+                                        .when(rep_focused && !rep_empty, |el| {
+                                            el.child(
+                                                div()
+                                                    .w(px(1.5))
+                                                    .h(px(13.))
+                                                    .ml(px(0.5))
+                                                    .bg(rgba(search_caret_color)),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(292.))
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id("search-replace-one")
+                                        .h(px(24.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(rgba(t.border_subtle))
+                                        .bg(rgba(t.bg_canvas))
+                                        .hover(|s| {
+                                            s.bg(rgba(t.bg_hover))
+                                                .border_color(rgba(t.border_color))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .text_xs()
+                                        .font_weight(WEIGHT_MEDIUM)
+                                        .text_color(rgba(t.text_primary))
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                            let _ = r_rep_one.update(cx, |root, cx| {
+                                                root.search_replace_current(window, cx);
+                                            });
+                                            cx.stop_propagation();
+                                        })
+                                        .child("Replace"),
+                                )
+                                .child(
+                                    div()
+                                        .id("search-replace-all")
+                                        .h(px(24.))
+                                        .px(px(8.))
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(rgba(t.border_subtle))
+                                        .bg(rgba(t.bg_canvas))
+                                        .hover(|s| {
+                                            s.bg(rgba(t.bg_hover))
+                                                .border_color(rgba(t.border_color))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .text_xs()
+                                        .font_weight(WEIGHT_MEDIUM)
+                                        .text_color(rgba(t.text_primary))
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                            let _ = r_rep_all.update(cx, |root, cx| {
+                                                root.search_replace_all(window, cx);
+                                            });
+                                            cx.stop_propagation();
+                                        })
+                                        .child("Replace All"),
+                                ),
+                        ),
+                );
+            }
+
+            outer = outer.child(search_section);
+        }
+
+        outer.into_any_element()
     }
 }
 

@@ -145,7 +145,10 @@ pub(super) fn modal_button(
         .border_1()
         .border_color(rgba(t.border_subtle))
         .bg(rgba(t.bg_hover))
-        .hover(|s| s.bg(rgba(t.bg_sunken)))
+        .hover(|s| {
+            s.bg(rgba(t.bg_sunken))
+                .border_color(rgba(t.border_color))
+        })
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             cb(cx);
         })

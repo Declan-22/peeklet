@@ -213,6 +213,20 @@ impl EditorState {
         self.cursor = self.len_chars();
     }
 
+    pub fn select_char_range(&mut self, start: usize, end: usize) {
+        let max = self.len_chars();
+        self.sel_anchor = Some(start.min(max));
+        self.cursor = end.min(max);
+    }
+
+    pub fn byte_to_char(&self, byte_idx: usize) -> usize {
+        self.text.byte_to_char(byte_idx.min(self.text.len_bytes()))
+    }
+
+    pub fn char_to_byte(&self, char_idx: usize) -> usize {
+        self.text.char_to_byte(char_idx.min(self.text.len_chars()))
+    }
+
     /// Select the word (or contiguous whitespace/punctuation run) under the
     /// current cursor position, used for double-clicking.
     pub fn select_word_at_cursor(&mut self) {
