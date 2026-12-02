@@ -12,7 +12,7 @@ use gpui::{
     div, point, prelude::*, px, rgba,
 };
 
-use crate::theme::Theme;
+use crate::theme::{Theme, rem};
 
 const EDGE_MARGIN: f32 = 6.0;
 const ANCHOR_GAP: f32 = 6.0;
@@ -33,18 +33,18 @@ pub fn render_anchored_tooltip(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(6.))
-        .px(px(7.))
-        .py(px(2.5))
-        .rounded(px(6.))
+        .gap(rem(6.))
+        .px(rem(7.))
+        .py(rem(2.5))
+        .rounded(rem(6.))
         .bg(rgba(bg))
         .border_1()
         .border_color(rgba(t.border_strong))
         .shadow(vec![t.shadow_md()])
         .font_family(crate::theme::FONT_UI)
         .font_weight(FontWeight::MEDIUM)
-        .text_size(px(12.5))
-        .line_height(px(16.))
+        .text_size(rem(12.5))
+        .line_height(rem(16.))
         .text_color(rgba(t.text_primary))
         .whitespace_nowrap()
         .child(label)
@@ -52,7 +52,7 @@ pub fn render_anchored_tooltip(
             el.child(
                 div()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_size(px(12.))
+                    .text_size(rem(12.))
                     .text_color(rgba(t.text_muted))
                     .child(key),
             )

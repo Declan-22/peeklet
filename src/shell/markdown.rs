@@ -317,6 +317,31 @@ pub fn markdown_symbol_spans(
                     i += 1;
                 }
             }
+            // Inline / display math: `$...$` or `$$...$$`
+            b'$' => {
+                if i + 1 < n && bytes[i + 1] == b'$' {
+                    if let Some(end_rel) = line[i + 2..].find("$$") {
+                        marks[i] = 1;
+                        marks[i + 1] = 1;
+                        let end = i + 2 + end_rel;
+                        marks[end] = 1;
+                        marks[end + 1] = 1;
+                        i = end + 2;
+                        continue;
+                    }
+                } else if i + 1 < n && !bytes[i + 1].is_ascii_whitespace() {
+                    if let Some(end_rel) = line[i + 1..].find('$') {
+                        let end = i + 1 + end_rel;
+                        if end > i + 1 && !bytes[end - 1].is_ascii_whitespace() {
+                            marks[i] = 1;
+                            marks[end] = 1;
+                            i = end + 1;
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
+            }
             _ => {
                 i += 1;
             }
@@ -358,6 +383,7 @@ struct InlineRendered {
     highlights: Vec<(Range<usize>, HighlightStyle)>,
     links: Vec<(Range<usize>, String)>,
     code_ranges: Vec<Range<usize>>,
+    math_ranges: Vec<(Range<usize>, String)>,
 }
 
 /// Merge an inner `HighlightStyle` on top of an outer inherited style.
@@ -392,6 +418,7 @@ fn parse_inline(src: &str, t: &Theme) -> InlineRendered {
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let mut links: Vec<(Range<usize>, String)> = Vec::new();
     let mut code_ranges: Vec<Range<usize>> = Vec::new();
+    let mut math_ranges: Vec<(Range<usize>, String)> = Vec::new();
     parse_inline_into(
         src,
         t,
@@ -400,12 +427,14 @@ fn parse_inline(src: &str, t: &Theme) -> InlineRendered {
         &mut highlights,
         &mut links,
         &mut code_ranges,
+        &mut math_ranges,
     );
     InlineRendered {
         text: out,
         highlights,
         links,
         code_ranges,
+        math_ranges,
     }
 }
 
@@ -417,6 +446,7 @@ fn parse_inline_into(
     highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
     links: &mut Vec<(Range<usize>, String)>,
     code_ranges: &mut Vec<Range<usize>>,
+    math_ranges: &mut Vec<(Range<usize>, String)>,
 ) {
     let bytes = src.as_bytes();
     let n = bytes.len();
@@ -440,6 +470,53 @@ fn parse_inline_into(
             out.push(ch);
             i += 1 + ch.len_utf8();
             continue;
+        }
+
+        // Inline math: `$$...$$` or `$...$` (leaf — no Markdown parsing inside).
+        if bytes[i] == b'$' {
+            if i + 1 < n && bytes[i + 1] == b'$' {
+                if let Some(end_rel) = src[i + 2..].find("$$") {
+                    let latex = src[i + 2..i + 2 + end_rel].trim();
+                    if !latex.is_empty() {
+                        flush_plain(&mut plain_start, out, highlights);
+                        let start = out.len();
+                        out.push('\u{FFFC}');
+                        let end = out.len();
+                        math_ranges.push((start..end, latex.to_string()));
+                        plain_start = out.len();
+                        i = i + 2 + end_rel + 2;
+                        continue;
+                    }
+                }
+            } else if i + 1 < n && !bytes[i + 1].is_ascii_whitespace() {
+                // Find next unescaped `$` not preceded by whitespace.
+                let mut j = i + 1;
+                let mut found = None;
+                while j < n {
+                    if bytes[j] == b'\\' && j + 1 < n {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == b'$' {
+                        if j > i + 1 && !bytes[j - 1].is_ascii_whitespace() {
+                            found = Some(j);
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(end_idx) = found {
+                    let latex = &src[i + 1..end_idx];
+                    flush_plain(&mut plain_start, out, highlights);
+                    let start = out.len();
+                    out.push('\u{FFFC}');
+                    let end = out.len();
+                    math_ranges.push((start..end, latex.to_string()));
+                    plain_start = out.len();
+                    i = end_idx + 1;
+                    continue;
+                }
+            }
         }
 
         // Inline code: `...` (leaf — no further Markdown parsing inside).
@@ -499,7 +576,7 @@ fn parse_inline_into(
                             },
                         );
                         let link_start = out.len();
-                        parse_inline_into(label, t, link_style, out, highlights, links, code_ranges);
+                        parse_inline_into(label, t, link_style, out, highlights, links, code_ranges, math_ranges);
                         let link_end = out.len();
                         if !is_image && link_start < link_end && !url.is_empty() {
                             links.push((link_start..link_end, url));
@@ -526,7 +603,7 @@ fn parse_inline_into(
                             ..Default::default()
                         },
                     );
-                    parse_inline_into(&src[i + 3..i + 3 + end_rel], t, style, out, highlights, links, code_ranges);
+                    parse_inline_into(&src[i + 3..i + 3 + end_rel], t, style, out, highlights, links, code_ranges, math_ranges);
                     plain_start = out.len();
                     i = i + 3 + end_rel + 3;
                     continue;
@@ -547,7 +624,7 @@ fn parse_inline_into(
                             ..Default::default()
                         },
                     );
-                    parse_inline_into(&src[i + 2..i + 2 + end_rel], t, style, out, highlights, links, code_ranges);
+                    parse_inline_into(&src[i + 2..i + 2 + end_rel], t, style, out, highlights, links, code_ranges, math_ranges);
                     plain_start = out.len();
                     i = i + 2 + end_rel + 2;
                     continue;
@@ -571,7 +648,7 @@ fn parse_inline_into(
                             ..Default::default()
                         },
                     );
-                    parse_inline_into(&src[i + 2..i + 2 + end_rel], t, style, out, highlights, links, code_ranges);
+                    parse_inline_into(&src[i + 2..i + 2 + end_rel], t, style, out, highlights, links, code_ranges, math_ranges);
                     plain_start = out.len();
                     i = i + 2 + end_rel + 2;
                     continue;
@@ -592,7 +669,7 @@ fn parse_inline_into(
                             ..Default::default()
                         },
                     );
-                    parse_inline_into(&src[i + 1..i + 1 + end_rel], t, style, out, highlights, links, code_ranges);
+                    parse_inline_into(&src[i + 1..i + 1 + end_rel], t, style, out, highlights, links, code_ranges, math_ranges);
                     plain_start = out.len();
                     i = i + 1 + end_rel + 1;
                     continue;
@@ -663,15 +740,23 @@ fn slice_highlights(
 }
 
 /// Render parsed inline Markdown. Inline code segments always render in
-/// `FONT_MONO`, and link segments get `cursor_pointer()` and open on click.
-fn render_inline_element(parsed: InlineRendered, wrap: bool) -> AnyElement {
-    if parsed.links.is_empty() && parsed.code_ranges.is_empty() {
+/// `FONT_MONO`, inline math (`$...$`) renders via the native LaTeX math engine,
+/// and link segments get `cursor_pointer()` and open on click.
+fn render_inline_element(
+    parsed: InlineRendered,
+    wrap: bool,
+    font_size: f32,
+    t: &Theme,
+) -> AnyElement {
+    if parsed.links.is_empty() && parsed.code_ranges.is_empty() && parsed.math_ranges.is_empty() {
         return StyledText::new(parsed.text)
             .with_highlights(parsed.highlights)
             .into_any_element();
     }
     let mut cuts: Vec<usize> = Vec::with_capacity(
-        2 + parsed.links.len() * 2 + parsed.code_ranges.len() * 2,
+        2 + parsed.links.len() * 2
+            + parsed.code_ranges.len() * 2
+            + parsed.math_ranges.len() * 2,
     );
     cuts.push(0);
     cuts.push(parsed.text.len());
@@ -680,6 +765,10 @@ fn render_inline_element(parsed: InlineRendered, wrap: bool) -> AnyElement {
         cuts.push(r.end);
     }
     for r in &parsed.code_ranges {
+        cuts.push(r.start);
+        cuts.push(r.end);
+    }
+    for (r, _) in &parsed.math_ranges {
         cuts.push(r.start);
         cuts.push(r.end);
     }
@@ -696,6 +785,19 @@ fn render_inline_element(parsed: InlineRendered, wrap: bool) -> AnyElement {
     for pair in cuts.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         if a >= b {
+            continue;
+        }
+        if let Some((_, latex)) = parsed
+            .math_ranges
+            .iter()
+            .find(|(r, _)| r.start <= a && b <= r.end)
+        {
+            row = row.child(
+                div()
+                    .px(px(1.))
+                    .flex_shrink_0()
+                    .child(super::math::render_math(latex, font_size, false, t)),
+            );
             continue;
         }
         let seg = parsed.text[a..b].to_string();
@@ -782,7 +884,7 @@ pub fn render_markdown_table(
                     FontWeight::NORMAL
                 })
                 .text_color(rgba(t.text_primary))
-                .child(render_inline_element(parsed, true));
+                .child(render_inline_element(parsed, true, font_size - 0.5, t));
             if col + 1 < col_count {
                 cell = cell.border_r_1().border_color(rgba(t.border_color));
             }
@@ -855,7 +957,7 @@ pub fn render_markdown_table_body(
                 .text_size(px(font_size - 0.5))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(rgba(t.text_primary))
-                .child(render_inline_element(parsed, true));
+                .child(render_inline_element(parsed, true, font_size - 0.5, t));
             if col + 1 < col_count {
                 cell = cell.border_r_1().border_color(rgba(t.border_color));
             }
@@ -936,7 +1038,7 @@ pub fn render_markdown_table_line(
                             .w_full()
                             .min_w(px(0.))
                             .overflow_hidden()
-                            .child(render_inline_element(parsed, true)),
+                            .child(render_inline_element(parsed, true, font_size - 0.5, t)),
                     );
                 if col + 1 < col_count {
                     cell = cell.border_r_1().border_color(rgba(t.border_color));
@@ -1084,6 +1186,24 @@ pub fn render_markdown_wrapped_row(
             .into_any_element();
     }
 
+    // Display math block (`$$...$$`).
+    if let Some(latex) = super::math::parse_display_math_line(full_line) {
+        if !is_first_wrap_row {
+            // Extra scroll-accounting slots in `split_wrap_cache` don't add
+            // blank gaps beneath the naturally sized display equation.
+            return div().w_full().h(px(0.)).into_any_element();
+        }
+        return div()
+            .w_full()
+            .min_h(px(row_height))
+            .py(px(4.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(super::math::render_math(latex, font_size, true, t))
+            .into_any_element();
+    }
+
     let trimmed = full_line.trim_start();
     let indent_spaces = full_line.len() - trimmed.len();
 
@@ -1126,7 +1246,7 @@ pub fn render_markdown_wrapped_row(
                     .whitespace_nowrap()
                     .overflow_hidden();
             }
-            return el.child(render_inline_element(parsed, natural_wrap)).into_any_element();
+            return el.child(render_inline_element(parsed, natural_wrap, size, t)).into_any_element();
         }
     }
 
@@ -1182,7 +1302,7 @@ pub fn render_markdown_wrapped_row(
         };
         return wrap
             .child(bar)
-            .child(text_el.child(render_inline_element(parsed, natural_wrap)))
+            .child(text_el.child(render_inline_element(parsed, natural_wrap, font_size, t)))
             .into_any_element();
     }
 
@@ -1319,7 +1439,7 @@ pub fn render_markdown_wrapped_row(
         };
         return wrap
             .child(marker)
-            .child(text_div.child(render_inline_element(parsed, natural_wrap)))
+            .child(text_div.child(render_inline_element(parsed, natural_wrap, font_size, t)))
             .into_any_element();
     }
 
@@ -1376,7 +1496,7 @@ pub fn render_markdown_wrapped_row(
                     .text_color(rgba(if is_first_wrap_row { t.text_primary } else { 0x00000000 }))
                     .child(num_label),
             )
-            .child(text_el.child(render_inline_element(parsed, natural_wrap)))
+            .child(text_el.child(render_inline_element(parsed, natural_wrap, font_size, t)))
             .into_any_element();
     }
 
@@ -1398,7 +1518,7 @@ pub fn render_markdown_wrapped_row(
             .whitespace_nowrap()
             .overflow_hidden();
     }
-    el.child(render_inline_element(parsed, natural_wrap)).into_any_element()
+    el.child(render_inline_element(parsed, natural_wrap, font_size, t)).into_any_element()
 }
 
 #[cfg(test)]

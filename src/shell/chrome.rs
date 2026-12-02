@@ -15,7 +15,7 @@ use super::media_io::PdfColorPreset;
 use super::panels::{ICON_BOOKMARKS, ICON_FILES, ICON_PDF, PanelKind};
 use super::root::{INK_PALETTE, INK_SIZE_MIN, MarkdownViewMode, RootView, Tab};
 use super::tooltip::render_anchored_tooltip;
-use crate::theme::{WEIGHT_MEDIUM, lerp_rgb, with_alpha};
+use crate::theme::{WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
 
 pub const TOP_BAR_HEIGHT: f32 = 36.0;
 pub const BOTTOM_BAR_HEIGHT: f32 = 30.0;
@@ -155,10 +155,11 @@ fn quarter_circle_to(
 /// The selected folder tab: rounded on top, curving out at the bottom into the
 /// content below. Painted as a canvas so the curves can overhang the tab.
 fn folder_tab_shape(bg: u32) -> impl gpui::IntoElement {
-    let curve = gpui::px(FOLDER_RADIUS);
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
+            let scale = window.rem_size().as_f32() / 16.0;
+            let curve = gpui::px(FOLDER_RADIUS * scale);
             let (top, bottom) = (bounds.top(), bounds.bottom());
             let (left, right) = (bounds.left(), bounds.right());
             let (tab_left, tab_right) = (left + curve, right - curve);
@@ -205,17 +206,18 @@ fn folder_tab_shape(bg: u32) -> impl gpui::IntoElement {
     .absolute()
     .top_0()
     .bottom_0()
-    .left(gpui::px(-FOLDER_RADIUS))
-    .right(gpui::px(-FOLDER_RADIUS))
+    .left(rem(-FOLDER_RADIUS))
+    .right(rem(-FOLDER_RADIUS))
 }
 
 /// Outline for the active folder tab: rides up the convex corners and over the
 /// tab, leaving the bottom edge open so it connects to the content below.
 fn folder_tab_outline(color: u32, draw_left: bool, open_bottom: bool) -> impl gpui::IntoElement {
-    let curve = gpui::px(FOLDER_RADIUS);
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
+            let scale = window.rem_size().as_f32() / 16.0;
+            let curve = gpui::px(FOLDER_RADIUS * scale);
             let (top, bottom) = (bounds.top(), bounds.bottom());
             let (left, right) = (bounds.left(), bounds.right());
             let (tab_left, tab_right) = (left + curve, right - curve);
@@ -270,8 +272,8 @@ fn folder_tab_outline(color: u32, draw_left: bool, open_bottom: bool) -> impl gp
     .absolute()
     .top_0()
     .bottom_0()
-    .left(gpui::px(-FOLDER_RADIUS))
-    .right(gpui::px(-FOLDER_RADIUS))
+    .left(rem(-FOLDER_RADIUS))
+    .right(rem(-FOLDER_RADIUS))
 }
 
 // ---------- Top bar ----------
@@ -295,13 +297,14 @@ pub struct TopBar {
 }
 
 impl gpui::RenderOnce for TopBar {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
         let t = *crate::theme::active(cx);
+        let scale = window.rem_size().as_f32() / 16.0;
 
         div()
             .id("top-bar")
             .w_full()
-            .h(px(TOP_BAR_HEIGHT))
+            .h(rem(TOP_BAR_HEIGHT))
             .flex()
             .flex_row()
             .items_center()
@@ -336,7 +339,7 @@ impl gpui::RenderOnce for TopBar {
                 deferred(
                     div()
                         .h_full()
-                        .pt(px(2.))
+                        .pt(rem(2.))
                         .flex_shrink_0()
                         .flex()
                         .flex_row()
@@ -372,7 +375,8 @@ impl gpui::RenderOnce for TopBar {
                         ))
                         .child(
                             div()
-                                .w(px((self.sidebar_width - TOP_BAR_CONTROL_CLUSTER_WIDTH)
+                                .w(px((self.sidebar_width
+                                    - TOP_BAR_CONTROL_CLUSTER_WIDTH * scale)
                                     .max(0.)))
                                 .h_full()
                                 .flex_shrink_0()
@@ -383,7 +387,7 @@ impl gpui::RenderOnce for TopBar {
                         // the tabs have already moved to the left.
                         .child(
                             div()
-                                .w(px(13.5 * (1.0 - self.sidebar_progress.clamp(0., 1.))))
+                                .w(rem(13.5 * (1.0 - self.sidebar_progress.clamp(0., 1.))))
                                 .h_full()
                                 .flex_shrink_0()
                                 .flex()
@@ -391,9 +395,9 @@ impl gpui::RenderOnce for TopBar {
                                 .justify_center()
                                 .child(
                                     div()
-                                        .w(px(2.))
-                                        .h(px(FOLDER_SEPARATOR_HEIGHT))
-                                        .rounded(px(2.))
+                                        .w(rem(2.))
+                                        .h(rem(FOLDER_SEPARATOR_HEIGHT))
+                                        .rounded(rem(2.))
                                         .bg(rgba(t.border_subtle)),
                                 ),
                         ),
@@ -407,7 +411,7 @@ impl gpui::RenderOnce for TopBar {
                 hovered: self.hovered,
                 dirty: self.dirty.clone(),
             })
-            .child(render_window_controls(t, cx))
+            .child(render_window_controls(t, window.is_maximized(), cx))
     }
 }
 
@@ -423,7 +427,7 @@ pub fn render_sidebar_controls(
 ) -> AnyElement {
     div()
         .id("sidebar-controls")
-        .h(px(TOP_BAR_HEIGHT))
+        .h(rem(TOP_BAR_HEIGHT))
         .flex()
         .flex_row()
         .items_center()
@@ -443,21 +447,21 @@ pub fn render_sidebar_controls(
 
 fn divider(color: u32) -> AnyElement {
     div()
-        .w(px(1.5))
-        .h(px(TOP_BAR_HEIGHT - 8.))
-        .my(px(4.))
-        .mx(px(6.))
-        .rounded(px(2.))
+        .w(rem(1.5))
+        .h(rem(TOP_BAR_HEIGHT - 8.))
+        .my(rem(4.))
+        .mx(rem(6.))
+        .rounded(rem(2.))
         .bg(rgba(color))
         .into_any_element()
 }
 
 fn tab_divider(color: u32) -> AnyElement {
     div()
-        .w(px(2.))
-        .h(px(FOLDER_SEPARATOR_HEIGHT))
-        .my(px((TOP_BAR_HEIGHT - FOLDER_SEPARATOR_HEIGHT) / 2.))
-        .mx(px(6.))
+        .w(rem(2.))
+        .h(rem(FOLDER_SEPARATOR_HEIGHT))
+        .my(rem((TOP_BAR_HEIGHT - FOLDER_SEPARATOR_HEIGHT) / 2.))
+        .mx(rem(6.))
         .bg(rgba(color))
         .into_any_element()
 }
@@ -479,11 +483,11 @@ fn render_menu_button(
         .flex()
         .items_center()
         .justify_center()
-        .w(px(TOP_BAR_BUTTON_SIZE))
-        .h(px(TOP_BAR_BUTTON_SIZE))
-        .ml(px(2.))
-        .my(px((TOP_BAR_HEIGHT - TOP_BAR_BUTTON_SIZE) / 2.))
-        .rounded(px(6.))
+        .w(rem(TOP_BAR_BUTTON_SIZE))
+        .h(rem(TOP_BAR_BUTTON_SIZE))
+        .ml(rem(2.))
+        .my(rem((TOP_BAR_HEIGHT - TOP_BAR_BUTTON_SIZE) / 2.))
+        .rounded(rem(6.))
         .cursor_pointer()
         .bg(rgba(bg))
         .on_hover({
@@ -503,8 +507,8 @@ fn render_menu_button(
         .child(
             svg()
                 .data(MENU_ICON)
-                .w(px(TOP_BAR_ICON_SIZE))
-                .h(px(TOP_BAR_ICON_SIZE))
+                .w(rem(TOP_BAR_ICON_SIZE))
+                .h(rem(TOP_BAR_ICON_SIZE))
                 .text_color(rgba(crate::theme::lerp_rgb(
                     t.text_muted,
                     t.text_primary,
@@ -524,11 +528,11 @@ fn render_sidebar_button(
         .flex()
         .items_center()
         .justify_center()
-        .w(px(TOP_BAR_BUTTON_SIZE))
-        .h(px(TOP_BAR_BUTTON_SIZE))
-        .ml(px(2.))
-        .my(px((TOP_BAR_HEIGHT - TOP_BAR_BUTTON_SIZE) / 2.))
-        .rounded(px(6.))
+        .w(rem(TOP_BAR_BUTTON_SIZE))
+        .h(rem(TOP_BAR_BUTTON_SIZE))
+        .ml(rem(2.))
+        .my(rem((TOP_BAR_HEIGHT - TOP_BAR_BUTTON_SIZE) / 2.))
+        .rounded(rem(6.))
         .cursor_pointer()
         .bg(rgba(crate::theme::lerp_rgb(
             t.bg_sunken,
@@ -552,8 +556,8 @@ fn render_sidebar_button(
         .child(
             svg()
                 .data(SIDEBAR_ICON_COMPACT)
-                .w(px(TOP_BAR_ICON_SIZE))
-                .h(px(TOP_BAR_ICON_SIZE))
+                .w(rem(TOP_BAR_ICON_SIZE))
+                .h(rem(TOP_BAR_ICON_SIZE))
                 .text_color(rgba(crate::theme::lerp_rgb(
                     t.text_muted,
                     t.text_primary,
@@ -573,11 +577,11 @@ fn render_settings_button(
         .flex()
         .items_center()
         .justify_center()
-        .w(px(TOP_BAR_BUTTON_SIZE))
-        .h(px(TOP_BAR_BUTTON_SIZE))
-        .ml(px(2.))
-        .my(px((TOP_BAR_HEIGHT - TOP_BAR_BUTTON_SIZE) / 2.))
-        .rounded(px(6.))
+        .w(rem(TOP_BAR_BUTTON_SIZE))
+        .h(rem(TOP_BAR_BUTTON_SIZE))
+        .ml(rem(2.))
+        .my(rem((TOP_BAR_HEIGHT - TOP_BAR_BUTTON_SIZE) / 2.))
+        .rounded(rem(6.))
         .cursor_pointer()
         .bg(rgba(crate::theme::lerp_rgb(
             t.bg_sunken,
@@ -601,8 +605,8 @@ fn render_settings_button(
         .child(
             svg()
                 .data(SETTINGS_ICON)
-                .w(px(TOP_BAR_ICON_SIZE))
-                .h(px(TOP_BAR_ICON_SIZE))
+                .w(rem(TOP_BAR_ICON_SIZE))
+                .h(rem(TOP_BAR_ICON_SIZE))
                 .text_color(rgba(crate::theme::lerp_rgb(
                     t.text_muted,
                     t.text_primary,
@@ -625,13 +629,13 @@ fn render_history_buttons(
         let fade = if id == "tab-undo" { undo_fade } else { redo_fade };
         div()
             .id(id)
-            .w(px(TOP_BAR_SMALL_BUTTON_SIZE))
-            .h(px(TOP_BAR_SMALL_BUTTON_SIZE))
-            .my(px((TOP_BAR_HEIGHT - TOP_BAR_SMALL_BUTTON_SIZE) / 2.))
+            .w(rem(TOP_BAR_SMALL_BUTTON_SIZE))
+            .h(rem(TOP_BAR_SMALL_BUTTON_SIZE))
+            .my(rem((TOP_BAR_HEIGHT - TOP_BAR_SMALL_BUTTON_SIZE) / 2.))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(6.))
+            .rounded(rem(6.))
             .cursor_pointer()
             .text_sm()
             .bg(rgba(crate::theme::lerp_rgb(
@@ -663,8 +667,8 @@ fn render_history_buttons(
                     } else {
                         REDO_ICON
                     })
-                    .w(px(TOP_BAR_ICON_SIZE))
-                    .h(px(TOP_BAR_ICON_SIZE))
+                    .w(rem(TOP_BAR_ICON_SIZE))
+                    .h(rem(TOP_BAR_ICON_SIZE))
                     .text_color(rgba(crate::theme::lerp_rgb(
                         if enabled {
                             t.text_muted
@@ -682,42 +686,79 @@ fn render_history_buttons(
         .flex()
         .flex_row()
         .items_center()
-        .ml(px(6.))
+        .ml(rem(6.))
         .child(button("tab-undo", can_undo))
         .child(button("tab-redo", can_redo))
         .child(tab_divider(t.border_subtle))
         .into_any_element()
 }
 
-fn render_window_controls(t: crate::theme::Theme, _cx: &App) -> AnyElement {
+fn render_window_controls(t: crate::theme::Theme, is_maximized: bool, _cx: &App) -> AnyElement {
     let control = |id: &'static str,
+                   area: gpui::WindowControlArea,
                    content: AnyElement,
                    on_press: Box<dyn Fn(&mut Window, &mut App)>|
      -> AnyElement {
-        div()
+        let el = div()
             .id(id)
-            .w(px(46.))
+            .w(rem(46.))
             .h_full()
             .occlude()
+            .window_control_area(area)
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .hover(|s| s.bg(rgba(t.bg_hover)))
+            .hover(|s| s.bg(rgba(t.bg_hover)));
+        #[cfg(not(target_os = "windows"))]
+        let el = el
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
             .on_click(move |_, window, cx| {
                 on_press(window, cx);
-            })
-            .child(content)
+            });
+        #[cfg(target_os = "windows")]
+        let _ = on_press;
+        el.child(content).into_any_element()
+    };
+
+    let max_icon = if is_maximized {
+        div()
+            .relative()
+            .size(px(10.))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .right(px(0.))
+                    .size(px(8.))
+                    .border_1()
+                    .border_color(rgba(t.text_secondary)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(0.))
+                    .left(px(0.))
+                    .size(px(8.))
+                    .bg(rgba(t.bg_sunken))
+                    .border_1()
+                    .border_color(rgba(t.text_secondary)),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .size(px(9.))
+            .border_1()
+            .border_color(rgba(t.text_secondary))
             .into_any_element()
     };
 
     div()
         .relative()
         .flex_shrink_0()
-        .w(px(46.0 * 3.0))
+        .w(rem(46.0 * 3.0))
         .h_full()
         .child(
             deferred(
@@ -732,8 +773,9 @@ fn render_window_controls(t: crate::theme::Theme, _cx: &App) -> AnyElement {
                     .border_color(rgba(t.border_subtle))
                     .child(control(
                         "window-minimize",
+                        gpui::WindowControlArea::Min,
                         div()
-                            .w(px(10.))
+                            .w(rem(10.))
                             .h(px(1.))
                             .bg(rgba(t.text_secondary))
                             .into_any_element(),
@@ -741,15 +783,13 @@ fn render_window_controls(t: crate::theme::Theme, _cx: &App) -> AnyElement {
                     ))
                     .child(control(
                         "window-maximize",
-                        div()
-                            .size(px(9.))
-                            .border_1()
-                            .border_color(rgba(t.text_secondary))
-                            .into_any_element(),
+                        gpui::WindowControlArea::Max,
+                        max_icon,
                         Box::new(|window, _| window.zoom_window()),
                     ))
                     .child(control(
                         "window-close",
+                        gpui::WindowControlArea::Close,
                         div()
                             .text_sm()
                             .text_color(rgba(t.text_primary))
@@ -889,7 +929,7 @@ impl gpui::RenderOnce for TabBar {
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
-                    .pr(px(8.))
+                    .pr(rem(8.))
                     .overflow_hidden()
                     .on_scroll_wheel(move |ev: &gpui::ScrollWheelEvent, _, cx| {
                         let delta = match ev.delta {
@@ -952,7 +992,7 @@ impl gpui::RenderOnce for TabBar {
                             .flex()
                             .flex_row()
                             .items_end()
-                            .px(px(8.))
+                            .px(rem(8.))
                             .children(self.tabs.iter().enumerate().map(|(i, tab)| {
                                 let root = self.root.clone();
                                 let root_right_click = self.root.clone();
@@ -1000,18 +1040,18 @@ impl gpui::RenderOnce for TabBar {
                                 div()
                                     .id(format!("tab-{tab_id}"))
                                     .group(format!("tab-{}", tab_id))
-                                    .h(px(TOP_BAR_HEIGHT - 6.))
-                                    .mt(px(6.))
+                                    .h(rem(TOP_BAR_HEIGHT - 6.))
+                                    .mt(rem(6.))
                                     .mb(px(0.))
-                                    .min_w(px(84.))
-                                    .max_w(px(TAB_MAX_WIDTH))
+                                    .min_w(rem(84.))
+                                    .max_w(rem(TAB_MAX_WIDTH))
                                     .flex_shrink_0()
                                     .flex()
                                     .flex_row()
                                     .items_stretch()
                                     .cursor_pointer()
-                                    .rounded_tl(px(FOLDER_RADIUS))
-                                    .rounded_tr(px(FOLDER_RADIUS))
+                                    .rounded_tl(rem(FOLDER_RADIUS))
+                                    .rounded_tr(rem(FOLDER_RADIUS))
                                     .relative()
                                     .left(px(visual_dx))
                                     .bg(rgba(0x00000000))
@@ -1074,18 +1114,18 @@ impl gpui::RenderOnce for TabBar {
                                     .child(deferred(
                                         div()
                                             .absolute()
-                                            .right(px(4.))
+                                            .right(rem(4.))
                                             .top_0()
                                             .bottom(px(0.))
-                                            .w(px(16.))
+                                            .w(rem(16.))
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .child(
                                                 div()
-                                                    .w(px(6.))
-                                                    .h(px(6.))
-                                                    .rounded(px(3.))
+                                                    .w(rem(6.))
+                                                    .h(rem(6.))
+                                                    .rounded(rem(3.))
                                                     .bg(rgba(t.text_secondary))
                                                     .opacity(if is_dirty && !is_hovered { 1.0 } else { 0.0 }),
                                             ),
@@ -1102,16 +1142,16 @@ impl gpui::RenderOnce for TabBar {
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .pl(px(if is_pinned || tab.is_global_search() {
+                                            .pl(rem(if is_pinned || tab.is_global_search() {
                                                 8.0
                                             } else {
                                                 FOLDER_PADDING_X
                                             }))
                                             // Keep the title clear of the close control and
                                             // give both sides enough breathing room.
-                                            .pr(px(28.))
+                                            .pr(rem(28.))
                                             .when(is_pinned || tab.is_global_search(), |el| {
-                                                el.gap(px(5.))
+                                                el.gap(rem(5.))
                                             })
                                             .on_hover({
                                                 let root = self.root.clone();
@@ -1142,14 +1182,14 @@ impl gpui::RenderOnce for TabBar {
                                                 };
                                                 let pin_btn = div()
                                                     .id(format!("tab-pin-{tab_id}"))
-                                                    .w(px(16.))
-                                                    .min_w(px(16.))
-                                                    .h(px(16.))
+                                                    .w(rem(16.))
+                                                    .min_w(rem(16.))
+                                                    .h(rem(16.))
                                                     .flex_shrink_0()
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .rounded(px(4.))
+                                                    .rounded(rem(4.))
                                                     .cursor_pointer()
                                                     .bg(rgba(with_alpha(pin_hover_bg, pin_fade)))
                                                     .on_hover(move |hovered, _, cx| {
@@ -1190,8 +1230,8 @@ impl gpui::RenderOnce for TabBar {
                                                     .child(
                                                         svg()
                                                             .data(TAB_PIN_ICON)
-                                                            .w(px(12.))
-                                                            .h(px(12.))
+                                                            .w(rem(12.))
+                                                            .h(rem(12.))
                                                             .text_color(rgba(lerp_rgb(
                                                                 t.text_faint,
                                                                 t.text_secondary,
@@ -1221,8 +1261,8 @@ impl gpui::RenderOnce for TabBar {
                                                 el.child(
                                                     svg()
                                                         .data(TAB_GLOBAL_SEARCH_ICON)
-                                                        .w(px(14.))
-                                                        .h(px(14.))
+                                                        .w(rem(14.))
+                                                        .h(rem(14.))
                                                         .flex_shrink_0()
                                                         .text_color(rgba(t.text_faint)),
                                                 )
@@ -1266,10 +1306,10 @@ impl gpui::RenderOnce for TabBar {
                                                 // is always mounted so hover timing cannot hide it.
                                                 div()
                                                     .absolute()
-                                                    .right(px(4.))
+                                                    .right(rem(4.))
                                                     .top_0()
                                                     .bottom(px(0.))
-                                                    .w(px(16.))
+                                                    .w(rem(16.))
                                                     .opacity(if is_hovered { 1.0 } else { 0.0 })
                                                     .flex()
                                                     .items_center()
@@ -1277,13 +1317,13 @@ impl gpui::RenderOnce for TabBar {
                                                     .child(
                                                         div()
                                                             .id(format!("tab-close-{tab_id}"))
-                                                            .w(px(16.))
-                                                            .min_w(px(16.))
-                                                            .h(px(16.))
+                                                            .w(rem(16.))
+                                                            .min_w(rem(16.))
+                                                            .h(rem(16.))
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
-                                                            .rounded(px(4.))
+                                                            .rounded(rem(4.))
                                                             .text_color(rgba(if close_hovered {
                                                                 t.text_primary
                                                             } else {
@@ -1326,8 +1366,8 @@ impl gpui::RenderOnce for TabBar {
                                                             .child(
                                                                 svg()
                                                                     .data(TAB_CLOSE_ICON)
-                                                                    .w(px(12.))
-                                                                    .h(px(12.))
+                                                                    .w(rem(12.))
+                                                                    .h(rem(12.))
                                                                     .text_color(rgba(
                                                                         if close_hovered {
                                                                             t.text_primary
@@ -1353,7 +1393,7 @@ impl gpui::RenderOnce for TabBar {
                                     .top_0()
                                     .bottom_0()
                                     .left_0()
-                                    .w(px(LEFT_FADE_W))
+                                    .w(rem(LEFT_FADE_W))
                                     .child(
                                         div()
                                             .absolute()
@@ -1402,7 +1442,7 @@ impl gpui::RenderOnce for TabBar {
                                     .top_0()
                                     .bottom_0()
                                     .right_0()
-                                    .w(px(RIGHT_FADE_W))
+                                    .w(rem(RIGHT_FADE_W))
                                     .child(
                                         div()
                                             .absolute()
@@ -1448,7 +1488,7 @@ impl gpui::RenderOnce for TabBar {
                                     .top_0()
                                     .bottom_0()
                                     .right_0()
-                                    .w(px(RIGHT_FADE_DRAG_W))
+                                    .w(rem(RIGHT_FADE_DRAG_W))
                                     // Outer occluder blocks hover/clicks on tabs underneath;
                                     // inner child sits above it in hit-test order so Windows
                                     // WM_NCHITTEST hits WindowControlArea::Drag (HTCAPTION).
@@ -1470,7 +1510,7 @@ impl gpui::RenderOnce for TabBar {
             .child(
                 div()
                     .relative()
-                    .w(px(DRAG_GAP_W))
+                    .w(rem(DRAG_GAP_W))
                     .h_full()
                     .flex_shrink_0()
                     .window_control_area(WindowControlArea::Drag)
@@ -1569,15 +1609,15 @@ const TOOLBAR_ICON_ARROW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" wi
 
 const TOOLBAR_ICON_MD_SPLIT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
-	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5">
-		<path stroke-linejoin="round" d="M11.992 21V3" />
-		<path d="M7.992 20c-1.3-.13-2.175-.423-2.828-1.084C3.992 17.729 3.992 15.819 3.992 12s0-5.73 1.172-6.916C5.817 4.422 6.692 4.13 7.992 4m8 16c1.3-.13 2.175-.422 2.829-1.084c1.171-1.187 1.171-3.096 1.171-6.916s0-5.73-1.171-6.916c-.629-.637-1.463-.932-2.684-1.068" />
-	</g>
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6.875 4h10.25A4.375 4.375 0 0 1 21.5 8.375v7.25A4.375 4.375 0 0 1 17.125 20H6.875A4.375 4.375 0 0 1 2.5 15.625v-7.25A4.375 4.375 0 0 1 6.875 4M12 4v16" />
 </svg>"#;
 
 const TOOLBAR_ICON_MD_STACKED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
-	<path fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="1.5" d="M11.992 2c2.8 0 4.2 0 5.27.545a5 5 0 0 1 2.185 2.185c.545 1.07.545 2.47.545 5.27v4c0 2.8 0 4.2-.545 5.27a5 5 0 0 1-2.185 2.185c-1.07.545-2.47.545-5.27.545s-4.2 0-5.27-.545a5 5 0 0 1-2.185-2.185c-.545-1.07-.545-2.47-.545-5.27v-4c0-2.8 0-4.2.545-5.27a5 5 0 0 1 2.185-2.185C7.792 2 9.192 2 11.992 2Z" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
+		<path d="M3.026 13.095C4.668 11.213 7.531 9 12 9s7.332 2.213 8.974 4.095C21.658 13.878 22 14.27 22 15s-.342 1.122-1.026 1.906C19.332 18.787 16.469 21 12 21s-7.332-2.213-8.974-4.094C2.342 16.122 2 15.73 2 15s.342-1.122 1.026-1.905M5 5l1.5 1.5M12 3v2m7 0l-1.5 1.5" />
+		<path d="M12 13.438V15m0 0v1.563M12 15h-1.25M12 15h1.25m1.25 0l-1.875-.625L12 12.5l-.625 1.875L9.5 15l1.875.625L12 17.5l.625-1.875z" />
+	</g>
 </svg>"#;
 
 const TOOLBAR_ICON_CHEVRON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
@@ -1777,13 +1817,13 @@ fn render_global_search_toolbar(
         let r_click = root.clone();
         let btn = div()
             .id(id)
-            .w(px(size_px))
-            .h(px(size_px))
+            .w(rem(size_px))
+            .h(rem(size_px))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(5.))
+            .rounded(rem(5.))
             .cursor_pointer()
             .bg(rgba(if active { t.accent_subtle } else { 0x00000000 }))
             .when(!active, |d| d.hover(|s| s.bg(rgba(t.bg_hover))))
@@ -1806,8 +1846,8 @@ fn render_global_search_toolbar(
             .child(
                 svg()
                     .data(icon)
-                    .w(px(icon_px))
-                    .h(px(icon_px))
+                    .w(rem(icon_px))
+                    .h(rem(icon_px))
                     .text_color(rgba(if active {
                         t.accent
                     } else {
@@ -1842,18 +1882,18 @@ fn render_global_search_toolbar(
     let gs_input = div()
         .id("global-search-input")
         .flex_1()
-        .min_w(px(120.))
-        .h(px(26.))
-        .pl(px(8.))
-        .pr(px(3.))
-        .rounded(px(7.))
+        .min_w(rem(120.))
+        .h(rem(26.))
+        .pl(rem(8.))
+        .pr(rem(3.))
+        .rounded(rem(7.))
         .bg(rgba(t.bg_canvas))
         .border_1()
         .border_color(rgba(t.border_subtle))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(2.))
+        .gap(rem(2.))
         .cursor_text()
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             let _ = r_focus.update(cx, |root, cx| {
@@ -1888,8 +1928,8 @@ fn render_global_search_toolbar(
                         div()
                             .absolute()
                             .left(px(0.))
-                            .w(px(1.5))
-                            .h(px(14.))
+                            .w(rem(1.5))
+                            .h(rem(14.))
                             .bg(rgba(caret_color)),
                     )
                 })
@@ -1901,8 +1941,8 @@ fn render_global_search_toolbar(
                 .when(gs_find_focused && !query_empty, |el| {
                     el.child(
                         div()
-                            .w(px(1.5))
-                            .h(px(14.))
+                            .w(rem(1.5))
+                            .h(rem(14.))
                             .ml(px(0.5))
                             .bg(rgba(caret_color)),
                     )
@@ -1940,12 +1980,12 @@ fn render_global_search_toolbar(
         ));
 
     let gs_controls = div()
-        .w(px(236.))
+        .w(rem(236.))
         .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(4.))
+        .gap(rem(4.))
         .child(gs_btn(
             "gs-toggle-replace",
             SEARCH_ICON_REPLACE,
@@ -1984,10 +2024,9 @@ fn render_global_search_toolbar(
             15.0,
             false,
             Box::new(|r, w, cx| {
+                let s = r.ui_scale;
                 let vh = w.viewport_size().height.as_f32()
-                    - TOP_BAR_HEIGHT
-                    - TOOLBAR_HEIGHT
-                    - BOTTOM_BAR_HEIGHT;
+                    - (TOP_BAR_HEIGHT + TOOLBAR_HEIGHT + BOTTOM_BAR_HEIGHT) * s;
                 r.global_search_prev(vh, cx);
             }),
         ))
@@ -2000,17 +2039,16 @@ fn render_global_search_toolbar(
             15.0,
             false,
             Box::new(|r, w, cx| {
+                let s = r.ui_scale;
                 let vh = w.viewport_size().height.as_f32()
-                    - TOP_BAR_HEIGHT
-                    - TOOLBAR_HEIGHT
-                    - BOTTOM_BAR_HEIGHT;
+                    - (TOP_BAR_HEIGHT + TOOLBAR_HEIGHT + BOTTOM_BAR_HEIGHT) * s;
                 r.global_search_next(vh, cx);
             }),
         ))
         .child(
             div()
-                .min_w(px(36.))
-                .px(px(4.))
+                .min_w(rem(36.))
+                .px(rem(4.))
                 .text_xs()
                 .font_weight(WEIGHT_MEDIUM)
                 .text_color(rgba(if gs_total == 0 && !query_empty {
@@ -2030,7 +2068,7 @@ fn render_global_search_toolbar(
         .relative()
         .ml(px(left_occ))
         .w(px(content_w))
-        .h(px(total_h))
+        .h(rem(total_h))
         .flex_shrink_0()
         .flex()
         .flex_col()
@@ -2047,12 +2085,12 @@ fn render_global_search_toolbar(
         .child(
             div()
                 .w_full()
-                .h(px(TOOLBAR_HEIGHT))
+                .h(rem(TOOLBAR_HEIGHT))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.))
-                .px(px(8.))
+                .gap(rem(8.))
+                .px(rem(8.))
                 .child(gs_input)
                 .child(gs_controls),
         );
@@ -2065,21 +2103,21 @@ fn render_global_search_toolbar(
         outer = outer.child(
             div()
                 .w_full()
-                .h(px(GS_REPLACE_ROW_H))
-                .px(px(8.))
-                .pb(px(4.))
+                .h(rem(GS_REPLACE_ROW_H))
+                .px(rem(8.))
+                .pb(rem(4.))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.))
+                .gap(rem(8.))
                 .child(
                     div()
                         .id("global-replace-input")
                         .flex_1()
-                        .min_w(px(120.))
-                        .h(px(24.))
-                        .px(px(8.))
-                        .rounded(px(7.))
+                        .min_w(rem(120.))
+                        .h(rem(24.))
+                        .px(rem(8.))
+                        .rounded(rem(7.))
                         .bg(rgba(t.bg_canvas))
                         .border_1()
                         .border_color(rgba(t.border_subtle))
@@ -2120,8 +2158,8 @@ fn render_global_search_toolbar(
                                         div()
                                             .absolute()
                                             .left(px(0.))
-                                            .w(px(1.5))
-                                            .h(px(13.))
+                                            .w(rem(1.5))
+                                            .h(rem(13.))
                                             .bg(rgba(caret_color)),
                                     )
                                 })
@@ -2133,8 +2171,8 @@ fn render_global_search_toolbar(
                                 .when(gs_rep_focused && !rep_empty, |el| {
                                     el.child(
                                         div()
-                                            .w(px(1.5))
-                                            .h(px(13.))
+                                            .w(rem(1.5))
+                                            .h(rem(13.))
                                             .ml(px(0.5))
                                             .bg(rgba(caret_color)),
                                     )
@@ -2143,18 +2181,18 @@ fn render_global_search_toolbar(
                 )
                 .child(
                     div()
-                        .w(px(236.))
+                        .w(rem(236.))
                         .flex_shrink_0()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(rem(6.))
                         .child(
                             div()
                                 .id("gs-replace-one")
-                                .h(px(24.))
-                                .px(px(8.))
-                                .rounded(px(6.))
+                                .h(rem(24.))
+                                .px(rem(8.))
+                                .rounded(rem(6.))
                                 .border_1()
                                 .border_color(rgba(t.border_subtle))
                                 .bg(rgba(t.bg_canvas))
@@ -2179,9 +2217,9 @@ fn render_global_search_toolbar(
                         .child(
                             div()
                                 .id("gs-replace-all")
-                                .h(px(24.))
-                                .px(px(8.))
-                                .rounded(px(6.))
+                                .h(rem(24.))
+                                .px(rem(8.))
+                                .rounded(rem(6.))
                                 .border_1()
                                 .border_color(rgba(t.border_subtle))
                                 .bg(rgba(t.bg_canvas))
@@ -2217,6 +2255,7 @@ impl gpui::RenderOnce for Toolbar {
         let is_image = root_upgrade.as_ref().map(|r| r.read(cx).active_is_image()).unwrap_or(false);
         let is_markdown = root_upgrade.as_ref().map(|r| r.read(cx).active_is_markdown()).unwrap_or(false);
         let is_svg = root_upgrade.as_ref().map(|r| r.read(cx).active_is_svg()).unwrap_or(false);
+        let is_typst = root_upgrade.as_ref().map(|r| r.read(cx).active_is_typst()).unwrap_or(false);
         let is_pdf = root_upgrade.as_ref().map(|r| r.read(cx).active_is_pdf()).unwrap_or(false);
         let is_global_search = root_upgrade
             .as_ref()
@@ -2234,6 +2273,7 @@ impl gpui::RenderOnce for Toolbar {
             })
             .unwrap_or((PdfColorPreset::Default, false, 0.0));
         let svg_split = root_upgrade.as_ref().map(|r| r.read(cx).svg_split_view).unwrap_or(true);
+        let typst_split = root_upgrade.as_ref().map(|r| r.read(cx).typst_split_view).unwrap_or(true);
         let md_mode = root_upgrade
             .as_ref()
             .map(|r| r.read(cx).markdown_mode)
@@ -2291,12 +2331,12 @@ impl gpui::RenderOnce for Toolbar {
             let root_hover = root.clone();
             let btn = div()
                 .id(id)
-                .w(px(28.))
-                .h(px(28.))
+                .w(rem(28.))
+                .h(rem(28.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(8.))
+                .rounded(rem(8.))
                 .cursor_pointer()
                 .border_1()
                 .border_color(rgba(if is_active { t.border_color } else { 0x00000000 }))
@@ -2360,24 +2400,24 @@ impl gpui::RenderOnce for Toolbar {
                     };
                     div()
                         .relative()
-                        .w(px(19.))
-                        .h(px(19.))
+                        .w(rem(19.))
+                        .h(rem(19.))
                         .when_some(tip_fill, |el, (tip_svg, tip_color)| {
                             el.child(
                                 svg()
                                     .data(tip_svg)
                                     .absolute()
                                     .inset_0()
-                                    .w(px(19.))
-                                    .h(px(19.))
+                                    .w(rem(19.))
+                                    .h(rem(19.))
                                     .text_color(rgba(tip_color)),
                             )
                         })
                         .child(
                             svg()
                                 .data(icon)
-                                .w(px(19.))
-                                .h(px(19.))
+                                .w(rem(19.))
+                                .h(rem(19.))
                                 .text_color(rgba(if is_active {
                                     t.text_primary
                                 } else {
@@ -2399,14 +2439,14 @@ impl gpui::RenderOnce for Toolbar {
             .relative()
             .window_control_area(WindowControlArea::Drag)
             .w_full()
-            .h(px(TOOLBAR_HEIGHT))
+            .h(rem(TOOLBAR_HEIGHT))
             .flex_shrink_0()
             .flex()
             .flex_row()
             .items_center()
             .justify_center()
-            .gap(px(4.))
-            .px(px(8.));
+            .gap(rem(4.))
+            .px(rem(8.));
 
         if is_image {
             // Cursor (0)
@@ -2471,12 +2511,12 @@ impl gpui::RenderOnce for Toolbar {
                 let shapes_active = active_tool == 4;
                 let shape_btn = div()
                     .id("toolbar-tool-shapes")
-                    .w(px(28.))
-                    .h(px(28.))
+                    .w(rem(28.))
+                    .h(rem(28.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(8.))
+                    .rounded(rem(8.))
                     .cursor_pointer()
                     .border_1()
                     .border_color(rgba(if shapes_active { t.border_color } else { 0x00000000 }))
@@ -2503,8 +2543,8 @@ impl gpui::RenderOnce for Toolbar {
                     .child(
                         svg()
                             .data(TOOLBAR_ICON_SHAPES)
-                            .w(px(19.))
-                            .h(px(19.))
+                            .w(rem(19.))
+                            .h(rem(19.))
                             .text_color(rgba(if shapes_active { t.text_primary } else { t.text_secondary })),
                     );
                 let mut shapes_wrap = div().relative().child(shape_btn);
@@ -2524,10 +2564,10 @@ impl gpui::RenderOnce for Toolbar {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .h(px(ENTRY_HEIGHT))
-                            .pl(px(6.))
-                            .pr(px(4.))
-                            .rounded(px(8.))
+                            .h(rem(ENTRY_HEIGHT))
+                            .pl(rem(6.))
+                            .pr(rem(4.))
+                            .rounded(rem(8.))
                             .text_sm()
                             .font_weight(WEIGHT_MEDIUM)
                             .text_color(rgba(t.text_primary))
@@ -2547,8 +2587,8 @@ impl gpui::RenderOnce for Toolbar {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(8.))
-                                    .child(svg().data(icon).w(px(14.)).h(px(14.)).text_color(rgba(t.text_primary)))
+                                    .gap(rem(8.))
+                                    .child(svg().data(icon).w(rem(14.)).h(rem(14.)).text_color(rgba(t.text_primary)))
                                     .child(label),
                             )
                     };
@@ -2556,19 +2596,19 @@ impl gpui::RenderOnce for Toolbar {
                         deferred(
                             div()
                                 .absolute()
-                                .top(px(32.))
+                                .top(rem(32.))
                                 .left(px(0.))
-                                .w(px(160.))
+                                .w(rem(160.))
                                 .occlude()
                                 .flex()
                                 .flex_col()
-                                .px(px(PANEL_PADDING_X))
-                                .py(px(PANEL_PADDING_Y))
-                                .gap(px(2.0))
+                                .px(rem(PANEL_PADDING_X))
+                                .py(rem(PANEL_PADDING_Y))
+                                .gap(rem(2.0))
                                 .bg(rgba(t.bg_canvas))
                                 .border_1()
                                 .border_color(rgba(t.border_subtle))
-                                .rounded(px(10.))
+                                .rounded(rem(10.))
                                 .shadow(vec![t.shadow_lg()])
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .child(opt_button(root_for_opt.clone(), 0, TOOLBAR_ICON_RECT, "Rectangle", selected_shape))
@@ -2584,9 +2624,9 @@ impl gpui::RenderOnce for Toolbar {
             // divider (matches bottom bar dividers)
             bar = bar.child(
                 div()
-                    .w(px(2.))
-                    .h(px(16.))
-                    .mx(px(6.))
+                    .w(rem(2.))
+                    .h(rem(16.))
+                    .mx(rem(6.))
                     .bg(rgba(t.border_subtle)),
             );
             // Crop (5)
@@ -2606,22 +2646,22 @@ impl gpui::RenderOnce for Toolbar {
                 bar = bar.child(
                     div()
                         .absolute()
-                        .right(px(8.))
+                        .right(rem((TOOLBAR_HEIGHT - 28.0) / 2.0))
                         .top_0()
                         .bottom_0()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(rem(6.))
                         .child(
                             div()
                                 .id("toolbar-crop-cancel")
-                                .h(px(24.))
-                                .px(px(10.))
+                                .h(rem(24.))
+                                .px(rem(10.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .rounded(px(7.))
+                                .rounded(rem(7.))
                                 .border_1()
                                 .border_color(rgba(t.border_color))
                                 .bg(rgba(t.bg_canvas))
@@ -2641,12 +2681,12 @@ impl gpui::RenderOnce for Toolbar {
                         .child(
                             div()
                                 .id("toolbar-crop-save")
-                                .h(px(24.))
-                                .px(px(10.))
+                                .h(rem(24.))
+                                .px(rem(10.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .rounded(px(7.))
+                                .rounded(rem(7.))
                                 .border_1()
                                 .border_color(rgba(t.accent))
                                 .bg(rgba(t.accent_subtle))
@@ -2693,14 +2733,14 @@ impl gpui::RenderOnce for Toolbar {
             let mut font_wrap = div().relative().child(
                 div()
                     .id("toolbar-md-font")
-                    .w(px(68.))
-                    .h(px(28.))
-                    .px(px(10.))
+                    .w(rem(68.))
+                    .h(rem(28.))
+                    .px(rem(10.))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .rounded(px(8.))
+                    .rounded(rem(8.))
                     .cursor_pointer()
                     .border_1()
                     .border_color(rgba(if md_font_open {
@@ -2737,7 +2777,7 @@ impl gpui::RenderOnce for Toolbar {
                     })
                     .child(
                         div()
-                            .text_size(px(if active_md_font == super::root::MarkdownFont::Sans {
+                            .text_size(rem(if active_md_font == super::root::MarkdownFont::Sans {
                                 14.0
                             } else {
                                 13.0
@@ -2750,8 +2790,8 @@ impl gpui::RenderOnce for Toolbar {
                     .child(
                         svg()
                             .data(TOOLBAR_ICON_CHEVRON)
-                            .w(px(12.))
-                            .h(px(12.))
+                            .w(rem(12.))
+                            .h(rem(12.))
                             .text_color(rgba(t.text_secondary)),
                     ),
             );
@@ -2763,20 +2803,20 @@ impl gpui::RenderOnce for Toolbar {
             if md_dropdown_display == Some(0) && md_dropdown_progress > 0.005 {
                 let mut font_menu = div()
                     .absolute()
-                    .top(px(30.))
+                    .top(rem(30.))
                     .left(px(0.))
-                    .w(px(104.))
+                    .w(rem(104.))
                     .opacity(md_dropdown_progress)
                     .occlude()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
-                    .px(px(PANEL_PADDING_X))
-                    .py(px(PANEL_PADDING_Y))
+                    .gap(rem(2.))
+                    .px(rem(PANEL_PADDING_X))
+                    .py(rem(PANEL_PADDING_Y))
                     .bg(rgba(t.bg_canvas))
                     .border_1()
                     .border_color(rgba(t.border_subtle))
-                    .rounded(px(10.))
+                    .rounded(rem(10.))
                     .shadow(vec![t.shadow_lg()])
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
                 let font_items = [
@@ -2791,9 +2831,9 @@ impl gpui::RenderOnce for Toolbar {
                         div()
                             .id(format!("toolbar-md-font-{}", font_opt.as_str()))
                             .w_full()
-                            .h(px(ENTRY_HEIGHT))
-                            .px(px(8.))
-                            .rounded(px(6.))
+                            .h(rem(ENTRY_HEIGHT))
+                            .px(rem(8.))
+                            .rounded(rem(6.))
                             .flex()
                             .items_center()
                             .cursor_pointer()
@@ -2807,7 +2847,7 @@ impl gpui::RenderOnce for Toolbar {
                             })
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(rem(13.))
                                     .font_family(font_opt.family())
                                     .font_weight(gpui::FontWeight::NORMAL)
                                     .text_color(rgba(if selected {
@@ -2824,7 +2864,7 @@ impl gpui::RenderOnce for Toolbar {
 
             let heading_indicator = if active_heading > 0 {
                 div()
-                    .w(px(18.))
+                    .w(rem(18.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2835,15 +2875,15 @@ impl gpui::RenderOnce for Toolbar {
                     .into_any_element()
             } else {
                 div()
-                    .w(px(18.))
+                    .w(rem(18.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(
                         svg()
                             .data(TOOLBAR_ICON_MD_PARAGRAPH)
-                            .w(px(15.))
-                            .h(px(15.))
+                            .w(rem(15.))
+                            .h(rem(15.))
                             .text_color(rgba(t.text_secondary)),
                     )
                     .into_any_element()
@@ -2853,14 +2893,14 @@ impl gpui::RenderOnce for Toolbar {
             let mut heading_wrap = div().relative().child(
                 div()
                     .id("toolbar-md-heading")
-                    .w(px(56.))
-                    .h(px(28.))
-                    .px(px(10.))
+                    .w(rem(56.))
+                    .h(rem(28.))
+                    .px(rem(10.))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .rounded(px(8.))
+                    .rounded(rem(8.))
                     .cursor_pointer()
                     .border_1()
                     .border_color(rgba(if md_heading_open {
@@ -2899,8 +2939,8 @@ impl gpui::RenderOnce for Toolbar {
                     .child(
                         svg()
                             .data(TOOLBAR_ICON_CHEVRON)
-                            .w(px(12.))
-                            .h(px(12.))
+                            .w(rem(12.))
+                            .h(rem(12.))
                             .text_color(rgba(t.text_secondary)),
                     ),
             );
@@ -2912,20 +2952,20 @@ impl gpui::RenderOnce for Toolbar {
             if md_dropdown_display == Some(1) && md_dropdown_progress > 0.005 {
                 let mut menu = div()
                     .absolute()
-                    .top(px(30.))
+                    .top(rem(30.))
                     .left(px(0.))
-                    .w(px(128.))
+                    .w(rem(128.))
                     .opacity(md_dropdown_progress)
                     .occlude()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
-                    .px(px(PANEL_PADDING_X))
-                    .py(px(PANEL_PADDING_Y))
+                    .gap(rem(2.))
+                    .px(rem(PANEL_PADDING_X))
+                    .py(rem(PANEL_PADDING_Y))
                     .bg(rgba(t.bg_canvas))
                     .border_1()
                     .border_color(rgba(t.border_subtle))
-                    .rounded(px(10.))
+                    .rounded(rem(10.))
                     .shadow(vec![t.shadow_lg()])
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
                 let items: [(usize, &'static str, f32); 7] = [
@@ -2944,9 +2984,9 @@ impl gpui::RenderOnce for Toolbar {
                         div()
                             .id(format!("toolbar-md-h-{level}"))
                             .w_full()
-                            .h(px(ENTRY_HEIGHT))
-                            .px(px(8.))
-                            .rounded(px(6.))
+                            .h(rem(ENTRY_HEIGHT))
+                            .px(rem(8.))
+                            .rounded(rem(6.))
                             .flex()
                             .items_center()
                             .cursor_pointer()
@@ -2960,7 +3000,7 @@ impl gpui::RenderOnce for Toolbar {
                             })
                             .child(
                                 div()
-                                    .text_size(px(size))
+                                    .text_size(rem(size))
                                     .font_weight(if level > 0 {
                                         WEIGHT_MEDIUM
                                     } else {
@@ -2987,12 +3027,12 @@ impl gpui::RenderOnce for Toolbar {
                 let root_hover = root.clone();
                 let btn = div()
                     .id(id)
-                    .w(px(28.))
-                    .h(px(28.))
+                    .w(rem(28.))
+                    .h(rem(28.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(8.))
+                    .rounded(rem(8.))
                     .cursor_pointer()
                     .bg(rgba(t.bg_canvas))
                     .hover(|s| s.bg(rgba(t.bg_hover)))
@@ -3015,8 +3055,8 @@ impl gpui::RenderOnce for Toolbar {
                     .child(
                         svg()
                             .data(icon)
-                            .w(px(16.))
-                            .h(px(16.))
+                            .w(rem(16.))
+                            .h(rem(16.))
                             .text_color(rgba(t.text_secondary)),
                     );
                 let mut wrap = div().relative().child(btn);
@@ -3031,9 +3071,9 @@ impl gpui::RenderOnce for Toolbar {
                 .child(heading_wrap)
                 .child(
                     div()
-                        .w(px(1.))
-                        .h(px(16.))
-                        .mx(px(4.))
+                        .w(rem(2.))
+                        .h(rem(16.))
+                        .mx(rem(6.))
                         .bg(rgba(t.border_subtle)),
                 )
                 .child(md_action(
@@ -3066,9 +3106,9 @@ impl gpui::RenderOnce for Toolbar {
                 ))
                 .child(
                     div()
-                        .w(px(1.))
-                        .h(px(16.))
-                        .mx(px(4.))
+                        .w(rem(2.))
+                        .h(rem(16.))
+                        .mx(rem(6.))
                         .bg(rgba(t.border_subtle)),
                 )
                 .child(md_action(
@@ -3116,15 +3156,17 @@ impl gpui::RenderOnce for Toolbar {
                 let root_hover = root.clone();
                 let btn = div()
                     .id(id)
-                    .w(px(28.))
-                    .h(px(28.))
+                    .w(rem(28.))
+                    .h(rem(28.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(8.))
+                    .rounded(rem(8.))
                     .cursor_pointer()
-                    .bg(rgba(if is_active { t.accent_subtle } else { t.bg_canvas }))
-                    .when(!is_active, |d| d.hover(|s| s.bg(rgba(t.bg_hover))))
+                    .border_1()
+                    .border_color(rgba(if is_active { t.border_color } else { 0x00000000 }))
+                    .bg(rgba(if is_active { t.bg_hover } else { t.bg_canvas }))
+                    .hover(|s| s.bg(rgba(t.bg_hover)))
                     .on_hover(move |hovered, _, cx| {
                         let _ = root_hover.update(cx, |root, cx| {
                             if *hovered {
@@ -3144,9 +3186,9 @@ impl gpui::RenderOnce for Toolbar {
                     .child(
                         svg()
                             .data(icon)
-                            .w(px(17.))
-                            .h(px(17.))
-                            .text_color(rgba(if is_active { t.accent } else { t.text_secondary })),
+                            .w(rem(17.))
+                            .h(rem(17.))
+                            .text_color(rgba(if is_active { t.text_primary } else { t.text_secondary })),
                     );
                 let mut wrap = div().relative().child(btn);
                 if let Some(tip) = show_tooltip(id, label, None) {
@@ -3158,72 +3200,84 @@ impl gpui::RenderOnce for Toolbar {
             bar = bar.child(
                 div()
                     .absolute()
-                    .right(px(8.))
+                    .right(rem((TOOLBAR_HEIGHT - 28.0) / 2.0))
                     .top_0()
                     .bottom_0()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(rem(4.))
                     .child(md_toggle("toolbar-md-split", TOOLBAR_ICON_MD_SPLIT, "Split View", MarkdownViewMode::Split))
                     .child(md_toggle("toolbar-md-stacked", TOOLBAR_ICON_MD_STACKED, "Live Preview", MarkdownViewMode::Stacked)),
             );
-        } else if is_svg {
+        } else if is_svg || is_typst {
+            let split_active = if is_typst { typst_split } else { svg_split };
+            let tip_id = if is_typst {
+                "toolbar-typst-split"
+            } else {
+                "toolbar-svg-split"
+            };
             let root_click = root.clone();
             let root_hover = root.clone();
-            let svg_btn = div()
-                .id("toolbar-svg-split")
-                .w(px(28.))
-                .h(px(28.))
+            let split_btn = div()
+                .id(tip_id)
+                .w(rem(28.))
+                .h(rem(28.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(8.))
+                .rounded(rem(8.))
                 .cursor_pointer()
-                .bg(rgba(if svg_split { t.accent_subtle } else { t.bg_canvas }))
-                .when(!svg_split, |d| d.hover(|s| s.bg(rgba(t.bg_hover))))
+                .border_1()
+                .border_color(rgba(if split_active { t.border_color } else { 0x00000000 }))
+                .bg(rgba(if split_active { t.bg_hover } else { t.bg_canvas }))
+                .hover(|s| s.bg(rgba(t.bg_hover)))
                 .on_hover(move |hovered, _, cx| {
                     let _ = root_hover.update(cx, |root, cx| {
                         if *hovered {
-                            root.set_toolbar_tooltip_hover(Some("toolbar-svg-split"), cx);
+                            root.set_toolbar_tooltip_hover(Some(tip_id), cx);
                         } else {
-                            root.clear_toolbar_tooltip_hover("toolbar-svg-split", cx);
+                            root.clear_toolbar_tooltip_hover(tip_id, cx);
                         }
                     });
                 })
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let _ = root_click.update(cx, |root, cx| {
-                        root.dismiss_toolbar_tooltip("toolbar-svg-split", cx);
-                        root.toggle_svg_split_view(cx);
+                        root.dismiss_toolbar_tooltip(tip_id, cx);
+                        if is_typst {
+                            root.toggle_typst_split_view(cx);
+                        } else {
+                            root.toggle_svg_split_view(cx);
+                        }
                     });
                     cx.stop_propagation();
                 })
                 .child(
                     svg()
                         .data(TOOLBAR_ICON_MD_SPLIT)
-                        .w(px(17.))
-                        .h(px(17.))
-                        .text_color(rgba(if svg_split {
-                            t.accent
+                        .w(rem(17.))
+                        .h(rem(17.))
+                        .text_color(rgba(if split_active {
+                            t.text_primary
                         } else {
                             t.text_secondary
                         })),
                 );
-            let mut svg_wrap = div().relative().child(svg_btn);
-            if let Some(tip) = show_tooltip("toolbar-svg-split", "Split View", None) {
-                svg_wrap = svg_wrap.child(tip);
+            let mut split_wrap = div().relative().child(split_btn);
+            if let Some(tip) = show_tooltip(tip_id, "Split View", None) {
+                split_wrap = split_wrap.child(tip);
             }
             bar = bar.child(
                 div()
                     .absolute()
-                    .right(px(8.))
+                    .right(rem((TOOLBAR_HEIGHT - 28.0) / 2.0))
                     .top_0()
                     .bottom_0()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(4.))
-                    .child(svg_wrap),
+                    .gap(rem(4.))
+                    .child(split_wrap),
             );
         } else if is_pdf {
             let root_click = root.clone();
@@ -3231,19 +3285,25 @@ impl gpui::RenderOnce for Toolbar {
             let is_active = pdf_color_open || pdf_color_preset != PdfColorPreset::Default;
             let pdf_btn = div()
                 .id("toolbar-pdf-colors")
-                .w(px(28.))
-                .h(px(28.))
+                .w(rem(28.))
+                .h(rem(28.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(8.))
+                .rounded(rem(8.))
                 .cursor_pointer()
+                .border_1()
+                .border_color(rgba(if is_active {
+                    t.border_color
+                } else {
+                    0x00000000
+                }))
                 .bg(rgba(if is_active {
-                    t.accent_subtle
+                    t.bg_hover
                 } else {
                     t.bg_canvas
                 }))
-                .when(!is_active, |d| d.hover(|s| s.bg(rgba(t.bg_hover))))
+                .hover(|s| s.bg(rgba(t.bg_hover)))
                 .on_hover(move |hovered, _, cx| {
                     let _ = root_hover.update(cx, |root, cx| {
                         if *hovered && !root.pdf_color_popup_open {
@@ -3264,10 +3324,10 @@ impl gpui::RenderOnce for Toolbar {
                 .child(
                     svg()
                         .data(TOOLBAR_ICON_PDF_COLORS)
-                        .w(px(18.))
-                        .h(px(18.))
+                        .w(rem(18.))
+                        .h(rem(18.))
                         .text_color(rgba(if is_active {
-                            t.accent
+                            t.text_primary
                         } else {
                             t.text_secondary
                         })),
@@ -3291,13 +3351,13 @@ impl gpui::RenderOnce for Toolbar {
             bar = bar.child(
                 div()
                     .absolute()
-                    .right(px(8.))
+                    .right(rem((TOOLBAR_HEIGHT - 28.0) / 2.0))
                     .top_0()
                     .bottom_0()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(rem(4.))
                     .child(pdf_wrap),
             );
         }
@@ -3364,7 +3424,7 @@ impl gpui::RenderOnce for Toolbar {
             .relative()
             .ml(px(left_occ))
             .w(px(content_w))
-            .h(px(TOOLBAR_HEIGHT + extra_h))
+            .h(rem(TOOLBAR_HEIGHT + extra_h))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -3394,13 +3454,13 @@ impl gpui::RenderOnce for Toolbar {
                 let r_click = root.clone();
                 let btn = div()
                     .id(id)
-                    .w(px(size_px))
-                    .h(px(size_px))
+                    .w(rem(size_px))
+                    .h(rem(size_px))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(5.))
+                    .rounded(rem(5.))
                     .cursor_pointer()
                     .bg(rgba(if active { t.accent_subtle } else { 0x00000000 }))
                     .when(!active, |d| d.hover(|s| s.bg(rgba(t.bg_hover))))
@@ -3423,8 +3483,8 @@ impl gpui::RenderOnce for Toolbar {
                     .child(
                         svg()
                             .data(icon)
-                            .w(px(icon_px))
-                            .h(px(icon_px))
+                            .w(rem(icon_px))
+                            .h(rem(icon_px))
                             .text_color(rgba(if active {
                                 t.accent
                             } else {
@@ -3456,18 +3516,18 @@ impl gpui::RenderOnce for Toolbar {
             let search_input = div()
                 .id("toolbar-search-input")
                 .flex_1()
-                .min_w(px(120.))
-                .h(px(26.))
-                .pl(px(8.))
-                .pr(px(3.))
-                .rounded(px(7.))
+                .min_w(rem(120.))
+                .h(rem(26.))
+                .pl(rem(8.))
+                .pr(rem(3.))
+                .rounded(rem(7.))
                 .bg(rgba(t.bg_canvas))
                 .border_1()
                 .border_color(rgba(t.border_subtle))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(2.))
+                .gap(rem(2.))
                 .cursor_text()
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     let _ = r_focus_find.update(cx, |root, cx| {
@@ -3500,8 +3560,8 @@ impl gpui::RenderOnce for Toolbar {
                                 div()
                                     .absolute()
                                     .left(px(0.))
-                                    .w(px(1.5))
-                                    .h(px(14.))
+                                    .w(rem(1.5))
+                                    .h(rem(14.))
                                     .bg(rgba(search_caret_color)),
                             )
                         })
@@ -3513,8 +3573,8 @@ impl gpui::RenderOnce for Toolbar {
                         .when(find_focused && !search_query.is_empty(), |el| {
                             el.child(
                                 div()
-                                    .w(px(1.5))
-                                    .h(px(14.))
+                                    .w(rem(1.5))
+                                    .h(rem(14.))
                                     .ml(px(0.5))
                                     .bg(rgba(search_caret_color)),
                             )
@@ -3554,12 +3614,12 @@ impl gpui::RenderOnce for Toolbar {
 
             // Right ~300px control cluster outside the search bar:
             let right_controls = div()
-                .w(px(292.))
+                .w(rem(292.))
                 .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(4.))
+                .gap(rem(4.))
                 .child(search_btn(
                     "search-toggle-replace",
                     SEARCH_ICON_REPLACE,
@@ -3613,8 +3673,8 @@ impl gpui::RenderOnce for Toolbar {
                 ))
                 .child(
                     div()
-                        .min_w(px(36.))
-                        .px(px(4.))
+                        .min_w(rem(36.))
+                        .px(rem(4.))
                         .text_xs()
                         .font_weight(WEIGHT_MEDIUM)
                         .text_color(rgba(if search_count == 0 && !search_query.is_empty() {
@@ -3645,13 +3705,13 @@ impl gpui::RenderOnce for Toolbar {
                 .child(
                     div()
                         .w_full()
-                        .h(px(SEARCH_ROW_H))
-                        .px(px(8.))
-                        .pb(px(4.))
+                        .h(rem(SEARCH_ROW_H))
+                        .px(rem(8.))
+                        .pb(rem(4.))
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(rem(8.))
                         .child(search_input)
                         .child(right_controls),
                 );
@@ -3665,21 +3725,21 @@ impl gpui::RenderOnce for Toolbar {
                 search_section = search_section.child(
                     div()
                         .w_full()
-                        .h(px(REPLACE_ROW_H))
-                        .px(px(8.))
-                        .pb(px(4.))
+                        .h(rem(REPLACE_ROW_H))
+                        .px(rem(8.))
+                        .pb(rem(4.))
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(rem(8.))
                         .child(
                             div()
                                 .id("toolbar-replace-input")
                                 .flex_1()
-                                .min_w(px(120.))
-                                .h(px(24.))
-                                .px(px(8.))
-                                .rounded(px(7.))
+                                .min_w(rem(120.))
+                                .h(rem(24.))
+                                .px(rem(8.))
+                                .rounded(rem(7.))
                                 .bg(rgba(t.bg_canvas))
                                 .border_1()
                                 .border_color(rgba(t.border_subtle))
@@ -3718,8 +3778,8 @@ impl gpui::RenderOnce for Toolbar {
                                                 div()
                                                     .absolute()
                                                     .left(px(0.))
-                                                    .w(px(1.5))
-                                                    .h(px(13.))
+                                                    .w(rem(1.5))
+                                                    .h(rem(13.))
                                                     .bg(rgba(search_caret_color)),
                                             )
                                         })
@@ -3731,8 +3791,8 @@ impl gpui::RenderOnce for Toolbar {
                                         .when(rep_focused && !rep_empty, |el| {
                                             el.child(
                                                 div()
-                                                    .w(px(1.5))
-                                                    .h(px(13.))
+                                                    .w(rem(1.5))
+                                                    .h(rem(13.))
                                                     .ml(px(0.5))
                                                     .bg(rgba(search_caret_color)),
                                             )
@@ -3741,18 +3801,18 @@ impl gpui::RenderOnce for Toolbar {
                         )
                         .child(
                             div()
-                                .w(px(292.))
+                                .w(rem(292.))
                                 .flex_shrink_0()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(6.))
+                                .gap(rem(6.))
                                 .child(
                                     div()
                                         .id("search-replace-one")
-                                        .h(px(24.))
-                                        .px(px(8.))
-                                        .rounded(px(6.))
+                                        .h(rem(24.))
+                                        .px(rem(8.))
+                                        .rounded(rem(6.))
                                         .border_1()
                                         .border_color(rgba(t.border_subtle))
                                         .bg(rgba(t.bg_canvas))
@@ -3777,9 +3837,9 @@ impl gpui::RenderOnce for Toolbar {
                                 .child(
                                     div()
                                         .id("search-replace-all")
-                                        .h(px(24.))
-                                        .px(px(8.))
-                                        .rounded(px(6.))
+                                        .h(rem(24.))
+                                        .px(rem(8.))
+                                        .rounded(rem(6.))
                                         .border_1()
                                         .border_color(rgba(t.border_subtle))
                                         .bg(rgba(t.bg_canvas))
@@ -3944,11 +4004,11 @@ fn ink_settings_popup(
     let slider = div()
         .id("ink-size-track")
         .relative()
-        .w(px(slider_width))
-        .h(px(INK_SLIDER_HEIGHT))
+        .w(rem(slider_width))
+        .h(rem(INK_SLIDER_HEIGHT))
         .border_1()
         .border_color(rgba(t.border_color))
-        .rounded(px(8.))
+        .rounded(rem(8.))
         .on_mouse_down(MouseButton::Left, move |ev, _window, cx| {
             let raw = INK_SIZE_MIN
                 + ((ev.position.x.as_f32() - origin_down.get() - track_left) / travel).clamp(0.0, 1.0)
@@ -3987,11 +4047,11 @@ fn ink_settings_popup(
         .child(
             div()
                 .absolute()
-                .left(px(track_left))
-                .top(px(1.0 + INK_SLIDER_PADDING))
-                .bottom(px(1.0 + INK_SLIDER_PADDING))
-                .w(px((toggle_x - 2.0 - track_left).max(0.0)))
-                .rounded(px(5.))
+                .left(rem(track_left))
+                .top(rem(1.0 + INK_SLIDER_PADDING))
+                .bottom(rem(1.0 + INK_SLIDER_PADDING))
+                .w(rem((toggle_x - 2.0 - track_left).max(0.0)))
+                .rounded(rem(5.))
                 .bg(rgba(t.border_color)),
         )
         // The handle, with a wider area around it to grab.
@@ -4000,10 +4060,10 @@ fn ink_settings_popup(
                 .id("ink-toggle-handle")
                 .group("ink-toggle")
                 .absolute()
-                .left(px(toggle_x - INK_TOGGLE_GRAB))
+                .left(rem(toggle_x - INK_TOGGLE_GRAB))
                 .top_0()
                 .bottom_0()
-                .w(px(INK_TOGGLE_WIDTH + INK_TOGGLE_GRAB * 2.0))
+                .w(rem(INK_TOGGLE_WIDTH + INK_TOGGLE_GRAB * 2.0))
                 .cursor_pointer()
                 .child(
                     div()
@@ -4011,11 +4071,11 @@ fn ink_settings_popup(
                             style.bg(rgba(t.text_muted))
                         })
                         .absolute()
-                        .left(px(INK_TOGGLE_GRAB))
-                        .top(px(2.))
-                        .bottom(px(2.))
-                        .w(px(INK_TOGGLE_WIDTH))
-                        .rounded(px(3.))
+                        .left(rem(INK_TOGGLE_GRAB))
+                        .top(rem(2.))
+                        .bottom(rem(2.))
+                        .w(rem(INK_TOGGLE_WIDTH))
+                        .rounded(rem(3.))
                         .bg(rgba(t.text_secondary)),
                 ),
         )
@@ -4023,10 +4083,10 @@ fn ink_settings_popup(
         .child(
             div()
                 .absolute()
-                .left(px(value_left))
+                .left(rem(value_left))
                 .top_0()
                 .bottom_0()
-                .w(px(INK_VALUE_WIDTH))
+                .w(rem(INK_VALUE_WIDTH))
                 .flex()
                 .items_center()
                 .justify_end()
@@ -4042,10 +4102,10 @@ fn ink_settings_popup(
         let chip_border = chip_border_color(value, is_dark);
         div()
             .id(format!("ink-swatch-{tool}-{value}"))
-            .w(px(INK_CHIP_OUTER))
-            .h(px(INK_CHIP_OUTER))
+            .w(rem(INK_CHIP_OUTER))
+            .h(rem(INK_CHIP_OUTER))
             .p(px(1.))
-            .rounded(px(6.))
+            .rounded(rem(6.))
             .border_1()
             .border_color(rgba(if selected { t.text_secondary } else { 0x00000000 }))
             .flex()
@@ -4061,18 +4121,18 @@ fn ink_settings_popup(
             })
             .child(
                 div()
-                    .w(px(INK_CHIP_INNER))
-                    .h(px(INK_CHIP_INNER))
-                    .rounded(px(5.))
+                    .w_full()
+                    .h_full()
+                    .rounded(rem(5.))
                     .border_1()
                     .border_color(rgba(chip_border))
                     .bg(rgba((value << 8) | 0xff)),
             )
     };
 
-    let mut palette = div().flex().flex_col().gap(px(INK_CHIP_GAP));
+    let mut palette = div().flex().flex_col().gap(rem(INK_CHIP_GAP));
     for row in INK_PALETTE.chunks(8) {
-        let mut line = div().flex().flex_row().gap(px(INK_CHIP_GAP));
+        let mut line = div().flex().flex_row().gap(rem(INK_CHIP_GAP));
         for value in row {
             line = line.child(swatch(root.clone(), tool, *value, *value == color));
         }
@@ -4116,7 +4176,7 @@ fn ink_settings_popup(
     .h_full();
 
     let preview_panel = div()
-        .w(px(INK_PREVIEW_PANEL_WIDTH))
+        .w(rem(INK_PREVIEW_PANEL_WIDTH))
         .flex_shrink_0()
         .overflow_hidden()
         .child(preview_canvas);
@@ -4128,7 +4188,7 @@ fn ink_settings_popup(
         .clamp(0.0, 255.0) as u32;
     let dot_rgba = (t.border_strong & 0xffffff00) | dot_alpha;
     let dotted_divider = div()
-        .w(px(INK_DIVIDER_WIDTH))
+        .w(rem(INK_DIVIDER_WIDTH))
         .flex_shrink_0()
         .child(
             canvas(
@@ -4155,21 +4215,21 @@ fn ink_settings_popup(
         );
 
     let controls_panel = div()
-        .w(px(INK_CONTROLS_WIDTH))
+        .w(rem(INK_CONTROLS_WIDTH))
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(8.))
-        .p(px(INK_POPUP_PADDING))
+        .gap(rem(8.))
+        .p(rem(INK_POPUP_PADDING))
         .child(palette)
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(rem(4.))
                 .child(
                     div()
-                        .ml(px(INK_SLIDER_PADDING))
+                        .ml(rem(INK_SLIDER_PADDING))
                         .text_xs()
                         .text_color(rgba(t.text_muted))
                         .child("Thickness"),
@@ -4183,9 +4243,9 @@ fn ink_settings_popup(
     deferred(
         div()
             .absolute()
-            .top(px(popup_top))
-            .left(px(popup_left))
-            .w(px(INK_POPUP_WIDTH))
+            .top(rem(popup_top))
+            .left(rem(popup_left))
+            .w(rem(INK_POPUP_WIDTH))
             .opacity(progress)
             .occlude()
             .flex()
@@ -4194,7 +4254,7 @@ fn ink_settings_popup(
             .bg(rgba(t.bg_canvas))
             .border_1()
             .border_color(rgba(t.border_color))
-            .rounded(px(12.))
+            .rounded(rem(12.))
             .shadow(vec![t.shadow_lg()])
             .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
             .child(preview_panel)
@@ -4218,9 +4278,9 @@ fn pdf_colors_popup(
         let inner = if preset == PdfColorPreset::Theme {
             // Split chip: half Light mode bg_canvas, half Dark mode bg_canvas.
             div()
-                .w(px(INK_CHIP_INNER))
-                .h(px(INK_CHIP_INNER))
-                .rounded(px(5.))
+                .w_full()
+                .h_full()
+                .rounded(rem(5.))
                 .overflow_hidden()
                 .border_1()
                 .border_color(rgba(t.border_strong))
@@ -4230,9 +4290,9 @@ fn pdf_colors_popup(
                 .child(div().w_1_2().h_full().bg(rgba(0x1c1c19ff)))
         } else {
             div()
-                .w(px(INK_CHIP_INNER))
-                .h(px(INK_CHIP_INNER))
-                .rounded(px(5.))
+                .w_full()
+                .h_full()
+                .rounded(rem(5.))
                 .border_1()
                 .border_color(rgba(chip_border))
                 .bg(rgba((preset.chip_rgb() << 8) | 0xff))
@@ -4240,10 +4300,10 @@ fn pdf_colors_popup(
 
         div()
             .id(format!("pdf-color-chip-{}", preset.as_str()))
-            .w(px(INK_CHIP_OUTER))
-            .h(px(INK_CHIP_OUTER))
+            .w(rem(INK_CHIP_OUTER))
+            .h(rem(INK_CHIP_OUTER))
             .p(px(1.))
-            .rounded(px(6.))
+            .rounded(rem(6.))
             .border_1()
             .border_color(rgba(if selected {
                 t.text_secondary
@@ -4263,9 +4323,9 @@ fn pdf_colors_popup(
             .child(inner)
     };
 
-    let mut grid = div().flex().flex_col().gap(px(INK_CHIP_GAP));
+    let mut grid = div().flex().flex_col().gap(rem(INK_CHIP_GAP));
     for row in PdfColorPreset::ALL.chunks(3) {
-        let mut line = div().flex().flex_row().gap(px(INK_CHIP_GAP));
+        let mut line = div().flex().flex_row().gap(rem(INK_CHIP_GAP));
         for &preset in row {
             line = line.child(swatch(root.clone(), preset, preset == active_preset));
         }
@@ -4275,15 +4335,15 @@ fn pdf_colors_popup(
     deferred(
         div()
             .absolute()
-            .top(px(30.))
+            .top(rem(30.))
             .right(px(0.))
             .opacity(progress)
             .occlude()
-            .p(px(INK_POPUP_PADDING))
+            .p(rem(INK_POPUP_PADDING))
             .bg(rgba(t.bg_canvas))
             .border_1()
             .border_color(rgba(t.border_color))
-            .rounded(px(12.))
+            .rounded(rem(12.))
             .shadow(vec![t.shadow_lg()])
             .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
             .child(grid),
@@ -4306,11 +4366,11 @@ impl gpui::RenderOnce for BottomBar {
         div()
             .id("bottom-bar")
             .w_full()
-            .h(px(BOTTOM_BAR_HEIGHT))
+            .h(rem(BOTTOM_BAR_HEIGHT))
             .flex()
             .flex_row()
             .items_center()
-            .px(px(6.))
+            .px(rem(6.))
             .bg(rgba(t.bg_canvas))
             .border_t_1()
             .border_color(rgba(t.border_subtle))
@@ -4323,7 +4383,7 @@ impl gpui::RenderOnce for BottomBar {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(4.));
+                        .gap(rem(4.));
                     for (i, item) in items.iter().enumerate() {
                         if i > 0 {
                             row = row.child(tab_divider(t.border_subtle));
@@ -4407,12 +4467,12 @@ impl gpui::RenderOnce for SidebarBottomBar {
             };
             let btn = div()
                 .id(id)
-                .w(px(BTN_SIZE))
-                .h(px(BTN_SIZE))
+                .w(rem(BTN_SIZE))
+                .h(rem(BTN_SIZE))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(5.))
+                .rounded(rem(5.))
                 .cursor_pointer()
                 .on_hover(move |hovered, _, cx| {
                     let _ = root_hover.update(cx, |root, cx| {
@@ -4434,8 +4494,8 @@ impl gpui::RenderOnce for SidebarBottomBar {
                 .child(
                     svg()
                         .data(icon)
-                        .w(px(icon_size))
-                        .h(px(icon_size))
+                        .w(rem(icon_size))
+                        .h(rem(icon_size))
                         .text_color(rgba(icon_color)),
                 );
             let mut wrap = div().relative().child(btn);
@@ -4450,9 +4510,9 @@ impl gpui::RenderOnce for SidebarBottomBar {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(BTN_GAP))
-            .p(px(TRACK_PAD))
-            .rounded(px(6.))
+            .gap(rem(BTN_GAP))
+            .p(rem(TRACK_PAD))
+            .rounded(rem(6.))
             .bg(rgba(t.bg_sunken))
             .border_1()
             .border_color(rgba(t.border_color))
@@ -4460,11 +4520,11 @@ impl gpui::RenderOnce for SidebarBottomBar {
                 track.child(
                     div()
                         .absolute()
-                        .top(px(TRACK_PAD))
-                        .left(px(TRACK_PAD + slide_pos * STEP))
-                        .w(px(BTN_SIZE))
-                        .h(px(BTN_SIZE))
-                        .rounded(px(5.))
+                        .top(rem(TRACK_PAD))
+                        .left(rem(TRACK_PAD + slide_pos * STEP))
+                        .w(rem(BTN_SIZE))
+                        .h(rem(BTN_SIZE))
+                        .rounded(rem(5.))
                         .bg(rgba(t.bg_elevated)),
                 )
             })
@@ -4499,11 +4559,11 @@ impl gpui::RenderOnce for SidebarBottomBar {
         div()
             .id("sidebar-bottom-bar")
             .w_full()
-            .h(px(BOTTOM_BAR_HEIGHT))
+            .h(rem(BOTTOM_BAR_HEIGHT))
             .flex()
             .flex_row()
             .items_center()
-            .px(px(2.))
+            .px(rem(2.))
             .bg(rgba(t.bg_canvas))
             .border_t_1()
             .border_color(rgba(t.border_subtle))

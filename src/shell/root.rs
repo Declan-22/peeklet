@@ -26,8 +26,9 @@ use super::dropdown::AppMenu;
 use super::ink::{self, InkHistory, InkStroke};
 use super::markdown;
 use super::md_actions::{
-    ListEnterAction, code_pos_for_row, list_enter_action, quote_pos_for_row, smart_backspace_pair,
-    smart_type_char, table_row_kind,
+    code_pos_for_row, delete_lines, detect_indent_width, duplicate_lines, indent_lines, move_lines,
+    outdent_lines, quote_pos_for_row, smart_backspace_pair, smart_enter, smart_tab,
+    smart_type_char, table_row_kind, toggle_line_comment,
 };
 use super::media_io::{
     InkRenderCache, PdfColorPreset, PdfDocState, bake_annotated_image, file_name_of,
@@ -41,9 +42,10 @@ use super::search::{
 };
 use super::svg_view;
 use super::syntax::{highlight_line_spans, is_code_path};
+use super::typst_view;
 use crate::editor::EditorState;
 use crate::persist::{Store, TabRecord};
-use crate::theme::{ThemeMode, WEIGHT_MEDIUM, with_alpha};
+use crate::theme::{ThemeMode, WEIGHT_MEDIUM, rem, with_alpha};
 
 #[derive(Clone)]
 pub struct Tab {
@@ -101,13 +103,40 @@ pub const INK_SIZE_MIN: f32 = 1.0;
 pub const INK_SIZE_MAX: f32 = 40.0;
 
 pub(crate) const ACCEPTED_FILE_EXTENSIONS: &[&str] = &[
-    "txt", "md", "markdown", "rs", "toml", "json", "yaml", "yml", "xml", "html", "css",
+    "txt", "md", "markdown", "typ", "rs", "toml", "json", "yaml", "yml", "xml", "html", "css",
     "js", "ts", "jsx", "tsx", "py", "go", "java", "c", "h", "cpp", "hpp", "sql", "ini",
     "conf", "csv", "tsv", "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "ico",
     "svg", "pdf", "mp3", "wav", "flac", "ogg", "m4a", "aac", "mp4", "mov",
     "avi", "mkv", "webm", "m4v", "obj", "fbx", "gltf", "glb", "stl", "ply", "3ds", "dae",
     "blend",
 ];
+
+/// Build the native Open File dialog with organized file-type categories.
+pub(crate) fn open_file_dialog() -> rfd::FileDialog {
+    rfd::FileDialog::new()
+        .add_filter("Supported Files", ACCEPTED_FILE_EXTENSIONS)
+        .add_filter("Documents", &["pdf", "md", "markdown", "txt", "csv", "tsv"])
+        .add_filter("Math & Typesetting", &["typ", "md", "markdown", "pdf"])
+        .add_filter(
+            "Code & Config",
+            &[
+                "rs", "py", "js", "ts", "jsx", "tsx", "c", "h", "cpp", "hpp", "go", "java",
+                "html", "css", "sql", "json", "toml", "yaml", "yml", "xml", "ini", "conf",
+            ],
+        )
+        .add_filter(
+            "Images & Vector",
+            &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "ico", "svg"],
+        )
+        .add_filter(
+            "Audio & Video",
+            &["mp3", "wav", "flac", "ogg", "m4a", "aac", "mp4", "mov", "avi", "mkv", "webm", "m4v"],
+        )
+        .add_filter(
+            "3D Models",
+            &["obj", "fbx", "gltf", "glb", "stl", "ply", "3ds", "dae", "blend"],
+        )
+}
 
 /// Fallback width estimate for a tab before its first layout pass measures it.
 pub(crate) const TAB_FALLBACK_WIDTH: f32 = 128.0;
@@ -215,7 +244,7 @@ fn viewer_kind(path: Option<&str>) -> ViewerKind {
         }
         "svg" => ViewerKind::Svg,
         "csv" | "tsv" => ViewerKind::Csv,
-        "txt" | "md" | "markdown" | "rs" | "toml" | "json" | "yaml" | "yml" | "xml"
+        "txt" | "md" | "markdown" | "typ" | "rs" | "toml" | "json" | "yaml" | "yml" | "xml"
         | "html" | "css" | "js" | "ts" | "jsx" | "tsx" | "py" | "go" | "java"
         | "c" | "h" | "cpp" | "hpp" | "sql" | "ini" | "conf" => ViewerKind::Text,
         _ => ViewerKind::Unknown,
@@ -257,8 +286,8 @@ const PREVIEW_TOP_PAD: f32 = 24.0;
 const PREVIEW_BOTTOM_PAD: f32 = 48.0;
 const CARET_HEIGHT: f32 = 17.0;
 
-fn content_height_for_rows(rows: usize) -> f32 {
-    rows as f32 * PREVIEW_LINE_HEIGHT + PREVIEW_TOP_PAD + PREVIEW_BOTTOM_PAD
+fn content_height_for_rows(rows: usize, scale: f32) -> f32 {
+    (rows as f32 * PREVIEW_LINE_HEIGHT + PREVIEW_TOP_PAD + PREVIEW_BOTTOM_PAD) * scale
 }
 /// Widest the text column ever gets; it stays centered in the viewport.
 const MAX_TEXT_WIDTH: f32 = 720.0;
@@ -334,6 +363,8 @@ struct VisibleRow {
     caret: Option<(f32, f32)>,
     /// Selection x-range (px) within the row, if any overlaps it.
     sel_px: Option<(f32, f32)>,
+    /// Number of vertical indent guide levels to render on this row (code files).
+    indent_guides: usize,
 }
 
 /// Shape-measured width of a preview string via the window text system.
@@ -468,6 +499,16 @@ pub struct RootView {
     pub(super) pdf_load_errors: HashSet<String>,
     pub(super) pdf_selection: Option<PdfSelection>,
     pub(super) pdf_page_bounds: Rc<std::cell::RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
+    pub(crate) typst_selection: Option<typst_view::TypstSelection>,
+    pub(crate) typst_page_bounds: Rc<std::cell::RefCell<HashMap<usize, (f32, f32, f32, f32)>>>,
+    pub(super) typst_compiled_doc: Option<typst_view::CompiledTypstDoc>,
+    pub(super) typst_compiled_tab: Option<(usize, u32, u32)>,
+    pub(super) typst_pending_key: u64,
+    pub(super) typst_debounce_task: Option<gpui::Task<()>>,
+    pub(super) typst_error_copied: bool,
+    pub(super) typst_error_copy_gen: u64,
+    /// Read-only selection in the Markdown Split rendered preview pane: `(anchor_line, current_line, dragging)`.
+    pub(crate) md_preview_sel: Option<(usize, usize, bool)>,
     pub(crate) pdf_page_reorder: Option<PdfPageReorderDrag>,
     pub(crate) pdf_thumb_slide_offsets: HashMap<usize, f32>,
     pub(crate) pdf_thumb_heights: Rc<std::cell::RefCell<HashMap<usize, f32>>>,
@@ -497,6 +538,8 @@ pub struct RootView {
     pub search_pdf_matches: Vec<PdfMatch>,
     pub search_current: usize,
     pub search_regex_error: bool,
+    /// Global UI scale multiplier (`0.75..=1.50`, persisted under `ui.scale`).
+    pub ui_scale: f32,
     /// Per-tab state for `Global Search` (`Ctrl+Shift+F`) tabs.
     pub(crate) global_searches: HashMap<usize, GlobalSearchState>,
     pub(super) image_zoom: f32,
@@ -633,6 +676,7 @@ pub struct RootView {
     pub md_font: MarkdownFont,
     /// Whether SVG Split View (code + live SVG preview) is enabled.
     pub svg_split_view: bool,
+    pub typst_split_view: bool,
     /// Cached prepared SVG preview keyed by `(tab_id, editor_version, text_primary)`.
     pub(super) svg_preview_cache: Option<((usize, u64, u32), Arc<gpui::Image>, Option<(f32, f32)>)>,
     /// Horizontal split ratio (0.2..=0.8) for Split view; snaps to 0.5.
@@ -771,6 +815,11 @@ impl RootView {
         let line_numbers = store.get("editor.line_numbers").map(|v| v == "true").unwrap_or(true);
         let syntax_highlighting = store.get("editor.syntax_highlighting").map(|v| v == "true").unwrap_or(true);
         let windows_open_with = store.get("windows.open_with").as_deref() != Some("disabled");
+        let ui_scale = store
+            .get("ui.scale")
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(1.0)
+            .clamp(0.75, 1.50);
         let pdf_color_preset = store
             .get("pdf.color_preset")
             .map(|v| PdfColorPreset::from_str(&v))
@@ -834,6 +883,15 @@ impl RootView {
             pdf_load_errors: HashSet::new(),
             pdf_selection: None,
             pdf_page_bounds: Rc::new(std::cell::RefCell::new(HashMap::new())),
+            typst_selection: None,
+            typst_page_bounds: Rc::new(std::cell::RefCell::new(HashMap::new())),
+            typst_compiled_doc: None,
+            typst_compiled_tab: None,
+            typst_pending_key: 0,
+            typst_debounce_task: None,
+            typst_error_copied: false,
+            typst_error_copy_gen: 0,
+            md_preview_sel: None,
             pdf_page_reorder: None,
             pdf_thumb_slide_offsets: HashMap::new(),
             pdf_thumb_heights: Rc::new(std::cell::RefCell::new(HashMap::new())),
@@ -858,6 +916,7 @@ impl RootView {
             search_pdf_matches: Vec::new(),
             search_current: 0,
             search_regex_error: false,
+            ui_scale,
             global_searches: HashMap::new(),
             image_zoom: 1.0,
             image_zoom_target: 1.0,
@@ -933,6 +992,7 @@ impl RootView {
             markdown_mode: MarkdownViewMode::Plain,
             md_font,
             svg_split_view: true,
+            typst_split_view: true,
             svg_preview_cache: None,
             md_split_ratio: 0.5,
             md_split_dragging: false,
@@ -1552,14 +1612,19 @@ impl RootView {
             .as_deref()
             .map(svg_view::is_svg_path)
             .unwrap_or(false);
+        let is_typst = active_path
+            .as_deref()
+            .map(typst_view::is_typst_path)
+            .unwrap_or(false);
         let wrap = if is_code { self.wrap_code_files } else { self.wrap_text_files };
         let gutter = if is_code && self.line_numbers {
-            LINE_NUMBER_GUTTER_WIDTH
+            LINE_NUMBER_GUTTER_WIDTH * self.ui_scale
         } else {
             0.0
         };
         let is_split = (is_markdown && self.markdown_mode == MarkdownViewMode::Split)
-            || (is_svg && self.svg_split_view);
+            || (is_svg && self.svg_split_view)
+            || (is_typst && self.typst_split_view);
         let effective_right_occ = if is_split {
             let full_col = (view_w - left_occ - right_occ).max(0.0);
             right_occ + full_col * (1.0 - self.md_split_ratio)
@@ -1584,6 +1649,22 @@ impl RootView {
     pub(crate) fn reset_caret_blink(&mut self) {
         self.caret_blink_epoch = Instant::now();
         self.last_caret_visible = true;
+    }
+
+    pub fn set_ui_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        // Snap to clean 5% steps within 75%..=150%.
+        let snapped = ((scale * 20.0).round() / 20.0).clamp(0.75, 1.50);
+        if (snapped - self.ui_scale).abs() < 0.001 {
+            return;
+        }
+        self.ui_scale = snapped;
+        self.store.set("ui.scale", &format!("{snapped:.2}"));
+        self.ascii_char_widths.clear();
+        self.cached_wrap = None;
+        self.cached_wrap_key = (usize::MAX, 0, 0);
+        self.cached_split_wrap = None;
+        self.cached_split_wrap_key = (usize::MAX, 0, 0, 0);
+        cx.notify();
     }
 
     /// Crisp on/off caret visibility derived from `caret_blink_epoch`.
@@ -1927,6 +2008,35 @@ impl RootView {
                         }
                         return;
                     }
+                    if self.active_is_typst() {
+                        if let (Some(sel), Some(doc)) =
+                            (self.typst_selection, self.typst_compiled_doc.as_ref())
+                        {
+                            if let Some(page) = doc.pages.get(sel.page) {
+                                let (selected, _) =
+                                    typst_view::typst_selection_spans(&page.spans, sel);
+                                if !selected.is_empty() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((a, b, _)) = self.md_preview_sel {
+                        if let Some(ed) = self.active_editor_mut() {
+                            let lo = a.min(b).min(ed.len_lines().saturating_sub(1));
+                            let hi = a.max(b).min(ed.len_lines().saturating_sub(1));
+                            let mut lines = Vec::with_capacity(hi - lo + 1);
+                            for li in lo..=hi {
+                                lines.push(ed.line_text(li));
+                            }
+                            let joined = lines.join("\n");
+                            if !joined.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(joined));
+                                return;
+                            }
+                        }
+                    }
                     if let Some(ed) = self.active_editor_mut() {
                         if let Some(text) = ed.selected_text() {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -2022,10 +2132,145 @@ impl RootView {
                     }
                     return;
                 }
+                // Typst inline formatting shortcuts (`Ctrl+B` -> `*...*`, `Ctrl+I` -> `_..._`, `Ctrl+E` -> `` `...` ``).
+                "b" if self.active_is_typst() && !mods.shift => {
+                    self.md_wrap_inline("*", "*", cx);
+                    return;
+                }
+                "i" if self.active_is_typst() && !mods.shift => {
+                    self.md_wrap_inline("_", "_", cx);
+                    return;
+                }
+                "e" if self.active_is_typst() && !mods.shift => {
+                    self.md_wrap_inline("`", "`", cx);
+                    return;
+                }
+                // Universal code & Typst editing chords.
+                "/" if !mods.shift => {
+                    let ext = self
+                        .tabs
+                        .get(self.active_tab)
+                        .and_then(|t| t.path.as_deref())
+                        .and_then(|p| std::path::Path::new(p).extension())
+                        .and_then(|e| e.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if let Some(ed) = self.active_editor_mut() {
+                        if toggle_line_comment(ed, &ext) {
+                            self.reset_caret_blink();
+                            self.editor_version = self.editor_version.wrapping_add(1);
+                            if let Some(tab) = self.tabs.get(self.active_tab) {
+                                self.mark_tab_dirty(tab.id);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+                "]" if !mods.shift => {
+                    let ext = self
+                        .tabs
+                        .get(self.active_tab)
+                        .and_then(|t| t.path.as_deref())
+                        .and_then(|p| std::path::Path::new(p).extension())
+                        .and_then(|e| e.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if let Some(ed) = self.active_editor_mut() {
+                        let iw = detect_indent_width(ed, &ext);
+                        if indent_lines(ed, iw) {
+                            self.reset_caret_blink();
+                            self.editor_version = self.editor_version.wrapping_add(1);
+                            if let Some(tab) = self.tabs.get(self.active_tab) {
+                                self.mark_tab_dirty(tab.id);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+                "[" if !mods.shift => {
+                    let ext = self
+                        .tabs
+                        .get(self.active_tab)
+                        .and_then(|t| t.path.as_deref())
+                        .and_then(|p| std::path::Path::new(p).extension())
+                        .and_then(|e| e.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if let Some(ed) = self.active_editor_mut() {
+                        let iw = detect_indent_width(ed, &ext);
+                        if outdent_lines(ed, iw) {
+                            self.reset_caret_blink();
+                            self.editor_version = self.editor_version.wrapping_add(1);
+                            if let Some(tab) = self.tabs.get(self.active_tab) {
+                                self.mark_tab_dirty(tab.id);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+                "d" if mods.shift => {
+                    if let Some(ed) = self.active_editor_mut() {
+                        if duplicate_lines(ed) {
+                            self.reset_caret_blink();
+                            self.editor_version = self.editor_version.wrapping_add(1);
+                            if let Some(tab) = self.tabs.get(self.active_tab) {
+                                self.mark_tab_dirty(tab.id);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+                "k" if mods.shift => {
+                    if let Some(ed) = self.active_editor_mut() {
+                        if delete_lines(ed) {
+                            self.reset_caret_blink();
+                            self.editor_version = self.editor_version.wrapping_add(1);
+                            if let Some(tab) = self.tabs.get(self.active_tab) {
+                                self.mark_tab_dirty(tab.id);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
                 _ => return,
             }
         }
+        // Alt+Up / Alt+Down moves the current line or selected lines.
+        if mods.alt && !mods.control && !mods.platform {
+            let dir = match ev.keystroke.key.as_str() {
+                "up" => Some(-1),
+                "down" => Some(1),
+                _ => None,
+            };
+            if let Some(dir) = dir {
+                if let Some(ed) = self.active_editor_mut() {
+                    if move_lines(ed, dir) {
+                        self.reset_caret_blink();
+                        self.editor_version = self.editor_version.wrapping_add(1);
+                        if let Some(tab) = self.tabs.get(self.active_tab) {
+                            self.mark_tab_dirty(tab.id);
+                        }
+                        cx.notify();
+                    }
+                }
+                return;
+            }
+        }
         let is_markdown = self.active_is_markdown();
+        let is_typst = self.active_is_typst();
+        let active_ext = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.path.as_deref())
+            .and_then(|p| std::path::Path::new(p).extension())
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         let Some(ed) = self.active_editor_mut() else {
             return;
         };
@@ -2051,15 +2296,14 @@ impl RootView {
                 mutated_text = true;
             }
             "enter" if clean => {
-                match list_enter_action(ed) {
-                    ListEnterAction::Insert(text) => ed.insert_str(&text),
-                    ListEnterAction::ClearLine { start, end } => {
-                        ed.replace_char_range(start, end, "", start, None);
-                    }
-                }
+                let indent_w = detect_indent_width(ed, &active_ext);
+                smart_enter(ed, is_markdown, is_typst, &active_ext, indent_w);
                 mutated_text = true;
             }
-            "tab" => return,
+            "tab" if clean => {
+                let indent_w = detect_indent_width(ed, &active_ext);
+                mutated_text = smart_tab(ed, mods.shift, indent_w);
+            }
             _ => {
                 if !clean {
                     return;
@@ -2072,7 +2316,9 @@ impl RootView {
                         }
                         let mut chars = filtered.chars();
                         if let (Some(ch), None) = (chars.next(), chars.next()) {
-                            if let Some(did_mutate) = smart_type_char(ed, ch, is_markdown) {
+                            if let Some(did_mutate) =
+                                smart_type_char(ed, ch, is_markdown, is_typst)
+                            {
                                 mutated_text = did_mutate;
                             } else {
                                 ed.insert_str(&filtered);
@@ -2116,7 +2362,7 @@ impl RootView {
         let mut rows: Vec<(crate::editor::VisualRow, f32, FontWeight)> = Vec::new();
         for line in cur_line.saturating_sub(1)..=(cur_line + 1).min(ed.len_lines().saturating_sub(1)) {
             let text = ed.line_text(line);
-            let size = PREVIEW_FONT_SIZE;
+            let size = PREVIEW_FONT_SIZE * self.ui_scale;
             let weight = FontWeight::NORMAL;
             let mut w = |s: &str| measure_text(window, s, color, size, weight, font_family);
             rows.extend(
@@ -2168,7 +2414,7 @@ impl RootView {
     fn handle_wheel(&mut self, ev: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
         let (raw_dx, raw_dy) = match ev.delta {
             ScrollDelta::Pixels(p) => (p.x.as_f32(), p.y.as_f32()),
-            ScrollDelta::Lines(p) => (p.x * 24.0, p.y * PREVIEW_LINE_HEIGHT),
+            ScrollDelta::Lines(p) => (p.x * 24.0 * self.ui_scale, p.y * PREVIEW_LINE_HEIGHT * self.ui_scale),
         };
         let (dx, dy) = if ev.modifiers.shift && raw_dx == 0.0 {
             (raw_dy, 0.0)
@@ -2233,7 +2479,7 @@ impl RootView {
     }
 
     fn begin_scroll_drag(&mut self, pointer_y: f32, thumb_top: f32, thumb_height: f32, track_h: f32, view_h: f32, cx: &mut Context<Self>) {
-        let track_y = TOP_BAR_HEIGHT;
+        let track_y = TOP_BAR_HEIGHT * self.ui_scale;
         let local_y = pointer_y - track_y;
         let max = self.scroll_max_for_geometry(view_h, thumb_height);
         if local_y >= thumb_top && local_y <= thumb_top + thumb_height {
@@ -2257,7 +2503,7 @@ impl RootView {
     }
 
     fn scroll_max_for_geometry(&self, view_h: f32, thumb_height: f32) -> f32 {
-        let total_h = content_height_for_rows(self.scroll_content_rows);
+        let total_h = content_height_for_rows(self.scroll_content_rows, self.ui_scale);
         let _ = thumb_height;
         (total_h - view_h).max(0.0)
     }
@@ -2273,6 +2519,8 @@ impl RootView {
         extend: bool,
         cx: &mut Context<Self>,
     ) {
+        self.md_preview_sel = None;
+        self.typst_selection = None;
         let Some(tab_id) = self
             .tabs
             .get(self.active_tab)
@@ -2292,22 +2540,26 @@ impl RootView {
         // The text viewport starts below both the top bar and the image/text
         // toolbar. Omitting the toolbar offset makes clicks resolve one or
         // more rows below the pointer.
-        let y_view = y_win - TOP_BAR_HEIGHT - TOOLBAR_HEIGHT;
+        let y_view = y_win - (TOP_BAR_HEIGHT + TOOLBAR_HEIGHT) * self.ui_scale;
         let view_h = Self::viewport_h(window);
         let font_family = self.font_family_for_path(
             self.tabs
                 .get(self.active_tab)
                 .and_then(|tab| tab.path.as_deref()),
         );
+        let scale = self.ui_scale;
+        let line_h = PREVIEW_LINE_HEIGHT * scale;
+        let font_sz = PREVIEW_FONT_SIZE * scale;
+        let top_pad = PREVIEW_TOP_PAD * scale;
         let ed = self.editors.entry(tab_id).or_insert_with(EditorState::new);
         let (buffer_line, row_start, row_end) = if geo.measure == f32::MAX {
             // Unwrapped: visual rows map 1-to-1 to buffer lines in O(1).
             let total_rows = ed.len_lines().max(1);
-            let total_h = content_height_for_rows(total_rows);
+            let total_h = content_height_for_rows(total_rows, scale);
             let max = (total_h - view_h).max(0.0);
             let offset = self.scroll_offset.min(max);
             let content_y = y_view + offset;
-            let idx = ((content_y - PREVIEW_TOP_PAD) / PREVIEW_LINE_HEIGHT)
+            let idx = ((content_y - top_pad) / line_h)
                 .floor()
                 .max(0.0) as usize;
             let line = idx.min(total_rows - 1);
@@ -2316,11 +2568,11 @@ impl RootView {
             if wrap.rows.is_empty() {
                 return;
             }
-            let total_h = content_height_for_rows(self.scroll_content_rows.max(wrap.rows.len()));
+            let total_h = content_height_for_rows(self.scroll_content_rows.max(wrap.rows.len()), scale);
             let max = (total_h - view_h).max(0.0);
             let offset = self.scroll_offset.min(max);
             let content_y = y_view + offset;
-            let idx = ((content_y - PREVIEW_TOP_PAD) / PREVIEW_LINE_HEIGHT)
+            let idx = ((content_y - top_pad) / line_h)
                 .floor()
                 .max(0.0) as usize;
             wrap.rows[idx.min(wrap.rows.len() - 1)]
@@ -2342,7 +2594,7 @@ impl RootView {
         let byte = if row_slice.is_empty() || x_text <= 0.0 {
             0
         } else {
-            shape_row(window, row_slice, color, PREVIEW_FONT_SIZE, FontWeight::NORMAL, font_family)
+            shape_row(window, row_slice, color, font_sz, FontWeight::NORMAL, font_family)
                 .closest_index_for_x(px(x_text))
         };
         let old_cursor = ed.cursor();
@@ -2698,7 +2950,7 @@ impl RootView {
             ed.select_char_range(c0, c1);
             let line = ed.char_to_line(c0);
             let view_h = Self::viewport_h(window);
-            self.scroll_offset = ((line as f32 * PREVIEW_LINE_HEIGHT) - view_h * 0.35).max(0.0);
+            self.scroll_offset = ((line as f32 * PREVIEW_LINE_HEIGHT * self.ui_scale) - view_h * 0.35).max(0.0);
         }
         self.search_focused = None;
         cx.notify();
@@ -2785,7 +3037,7 @@ impl RootView {
         }
         if let (Some(line), Some(win)) = (target_line, window) {
             let view_h = Self::viewport_h(win);
-            self.scroll_offset = ((line as f32 * PREVIEW_LINE_HEIGHT) - view_h * 0.35).max(0.0);
+            self.scroll_offset = ((line as f32 * PREVIEW_LINE_HEIGHT * self.ui_scale) - view_h * 0.35).max(0.0);
         }
     }
 
@@ -3159,7 +3411,43 @@ impl RootView {
         }
         if let Some(line) = target_line {
             let view_h = Self::viewport_h(window);
-            self.scroll_offset = ((line as f32 * PREVIEW_LINE_HEIGHT) - view_h * 0.35).max(0.0);
+            self.scroll_offset = ((line as f32 * PREVIEW_LINE_HEIGHT * self.ui_scale) - view_h * 0.35).max(0.0);
+        }
+        self.reset_caret_blink();
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Jump the active editor cursor and viewport to a Typst compilation error's
+    /// 0-based `(line, col)` location.
+    pub(super) fn jump_to_typst_error(
+        &mut self,
+        line: usize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut target_line = None;
+        if let Some(ed) = self.active_editor_mut() {
+            if ed.len_lines() > 0 {
+                let l = line.min(ed.len_lines() - 1);
+                let line_start = ed.line_start_char(l);
+                let line_len = ed.line_char_len(l);
+                let pos = line_start + col.min(line_len);
+                ed.select_char_range(pos, pos);
+                target_line = Some(l);
+            }
+        }
+        if let Some(l) = target_line {
+            let row_idx = self
+                .cached_wrap
+                .as_ref()
+                .map(|w| w.rows.partition_point(|&(bl, _, _)| bl < l))
+                .unwrap_or(l);
+            let view_h = Self::viewport_h(window);
+            let line_h = PREVIEW_LINE_HEIGHT * self.ui_scale;
+            let max_scroll = self.scroll_max_for_geometry(view_h, 0.0);
+            self.scroll_offset = ((row_idx as f32 * line_h) - view_h * 0.35).clamp(0.0, max_scroll);
         }
         self.reset_caret_blink();
         window.focus(&self.focus, cx);
@@ -3187,8 +3475,9 @@ impl RootView {
     }
 
     pub fn scroll_global_search(&mut self, delta_y: f32, viewport_h: f32, cx: &mut Context<Self>) {
+        let scale = self.ui_scale;
         if let Some(gs) = self.active_global_search_mut() {
-            let max_s = (gs.total_height - viewport_h.max(120.0)).max(0.0);
+            let max_s = (gs.total_height * scale - viewport_h.max(120.0)).max(0.0);
             let next = (gs.scroll_y - delta_y).clamp(0.0, max_s);
             if (next - gs.scroll_y).abs() > 0.1 {
                 gs.scroll_y = next;
@@ -4928,18 +5217,17 @@ impl RootView {
 
     /// Viewport height: window minus top and bottom bars and the toolbar.
     pub(super) fn viewport_h(window: &mut Window) -> f32 {
+        let scale = window.rem_size().as_f32() / 16.0;
         (window.viewport_size().height.as_f32()
-            - TOP_BAR_HEIGHT
-            - BOTTOM_BAR_HEIGHT
-            - TOOLBAR_HEIGHT)
+            - (TOP_BAR_HEIGHT + BOTTOM_BAR_HEIGHT + TOOLBAR_HEIGHT) * scale)
             .max(0.0)
     }
 
     fn scrollbar_thumb_height(&self, window: &mut Window) -> f32 {
         let track_h = Self::viewport_h(window);
-        let total_h = content_height_for_rows(self.scroll_content_rows);
+        let total_h = content_height_for_rows(self.scroll_content_rows, self.ui_scale);
         (track_h / total_h.max(1.0) * track_h)
-            .max(24.0)
+            .max(24.0 * self.ui_scale)
             .min(track_h)
     }
 
@@ -5079,10 +5367,11 @@ impl RootView {
                 .into_any_element();
         }
 
+        let scale = self.ui_scale;
         let scroll_y = gs.scroll_y;
-        let total_height = gs.total_height;
+        let total_height = gs.total_height * scale;
         let current_match = gs.current_match;
-        let vis = gs.visible_row_range(viewport_h);
+        let vis = gs.visible_row_range(viewport_h / scale);
         let match_bg = t.selection;
         let active_match_bg = with_alpha(t.accent, if is_dark { 0.36 } else { 0.26 });
         let syntax_on = self.syntax_highlighting;
@@ -5090,7 +5379,7 @@ impl RootView {
         let mut visible_elements: Vec<gpui::AnyElement> = Vec::with_capacity(vis.len());
 
         for row_idx in vis {
-            let y = gs.row_y[row_idx] - scroll_y;
+            let y = gs.row_y[row_idx] * scale - scroll_y;
             let row = &gs.rows[row_idx];
             match row {
                 GlobalSearchRow::FileHeader {
@@ -5115,17 +5404,17 @@ impl RootView {
                         .left(px(0.))
                         .right(px(0.))
                         .top(px(y))
-                        .h(px(GS_HEADER_H))
-                        .px(px(8.))
+                        .h(rem(GS_HEADER_H))
+                        .px(rem(8.))
                         .flex()
                         .items_center()
                         .child(
                             div()
                                 .id(format!("gs-hdr-bar-{row_idx}"))
                                 .w_full()
-                                .h(px(28.))
-                                .px(px(8.))
-                                .rounded(px(6.))
+                                .h(rem(28.))
+                                .px(rem(8.))
+                                .rounded(rem(6.))
                                 .bg(rgba(t.bg_sunken))
                                 .border_1()
                                 .border_color(rgba(t.border_subtle))
@@ -5137,7 +5426,7 @@ impl RootView {
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(6.))
+                                .gap(rem(6.))
                                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                     let _ = r_toggle.update(cx, |root, cx| {
                                         root.global_search_toggle_collapse_file(tid, cx);
@@ -5145,52 +5434,69 @@ impl RootView {
                                     cx.stop_propagation();
                                 })
                                 .child(
-                                    svg()
-                                        .data(chevron)
-                                        .w(px(12.))
-                                        .h(px(12.))
-                                        .flex_shrink_0()
-                                        .text_color(rgba(t.text_muted)),
-                                )
-                                .child(
                                     div()
-                                        .text_sm()
-                                        .font_weight(WEIGHT_MEDIUM)
-                                        .text_color(rgba(t.text_primary))
-                                        .whitespace_nowrap()
-                                        .child(title.clone()),
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(rem(6.))
+                                        .overflow_hidden()
+                                        .child(
+                                            svg()
+                                                .data(chevron)
+                                                .w(rem(12.))
+                                                .h(rem(12.))
+                                                .flex_shrink_0()
+                                                .text_color(rgba(t.text_muted)),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w(px(0.))
+                                                .flex_shrink(1.0)
+                                                .text_sm()
+                                                .font_weight(WEIGHT_MEDIUM)
+                                                .text_color(rgba(t.text_primary))
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .child(title.clone()),
+                                        )
+                                        .when(!dir.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .min_w(px(0.))
+                                                    .flex_shrink(2.0)
+                                                    .text_xs()
+                                                    .text_color(rgba(t.text_muted))
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .child(dir.clone()),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(rgba(t.text_faint))
+                                                .whitespace_nowrap()
+                                                .child(format!("{match_count}")),
+                                        ),
                                 )
-                                .when(!dir.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgba(t.text_muted))
-                                            .whitespace_nowrap()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .child(dir.clone()),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgba(t.text_faint))
-                                        .whitespace_nowrap()
-                                        .child(format!("{match_count}")),
-                                )
-                                .child(div().flex_1())
                                 .child(
                                     div()
                                         .id(format!("gs-open-{row_idx}"))
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .rounded(px(4.))
+                                        .flex_shrink_0()
+                                        .px(rem(6.))
+                                        .py(rem(2.))
+                                        .rounded(rem(4.))
                                         .hover(|s| s.bg(rgba(t.bg_active)))
                                         .cursor_pointer()
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(6.))
+                                        .gap(rem(6.))
                                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                             let _ = r_open.update(cx, |root, cx| {
                                                 root.activate_tab(tid, cx);
@@ -5266,9 +5572,9 @@ impl RootView {
                     let gutter_action: gpui::AnyElement = if *is_first && *can_expand_up {
                         div()
                             .id(format!("gs-exp-up-{row_idx}"))
-                            .w(px(14.))
-                            .h(px(14.))
-                            .rounded(px(3.))
+                            .w(rem(14.))
+                            .h(rem(14.))
+                            .rounded(rem(3.))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -5283,17 +5589,17 @@ impl RootView {
                             .child(
                                 svg()
                                     .data(ICON_EXPAND_UP)
-                                    .w(px(11.))
-                                    .h(px(11.))
+                                    .w(rem(11.))
+                                    .h(rem(11.))
                                     .text_color(rgba(t.text_faint)),
                             )
                             .into_any_element()
                     } else if *is_last && *can_expand_down {
                         div()
                             .id(format!("gs-exp-dn-{row_idx}"))
-                            .w(px(14.))
-                            .h(px(14.))
-                            .rounded(px(3.))
+                            .w(rem(14.))
+                            .h(rem(14.))
+                            .rounded(rem(3.))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -5310,13 +5616,13 @@ impl RootView {
                             .child(
                                 svg()
                                     .data(ICON_EXPAND_DOWN)
-                                    .w(px(11.))
-                                    .h(px(11.))
+                                    .w(rem(11.))
+                                    .h(rem(11.))
                                     .text_color(rgba(t.text_faint)),
                             )
                             .into_any_element()
                     } else {
-                        div().w(px(14.)).h(px(14.)).into_any_element()
+                        div().w(rem(14.)).h(rem(14.)).into_any_element()
                     };
 
                     let line_el = div()
@@ -5325,7 +5631,7 @@ impl RootView {
                         .left(px(0.))
                         .right(px(0.))
                         .top(px(y))
-                        .h(px(GS_LINE_H))
+                        .h(rem(GS_LINE_H))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -5346,10 +5652,10 @@ impl RootView {
                         })
                         .child(
                             div()
-                                .w(px(68.))
+                                .w(rem(68.))
                                 .flex_shrink_0()
-                                .pl(px(10.))
-                                .pr(px(12.))
+                                .pl(rem(10.))
+                                .pr(rem(12.))
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -5367,7 +5673,7 @@ impl RootView {
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .pr(px(16.))
+                                .pr(rem(16.))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .font_family(if *is_code {
@@ -5375,7 +5681,7 @@ impl RootView {
                                 } else {
                                     crate::theme::FONT_TEXT
                                 })
-                                .text_size(px(13.))
+                                .text_size(rem(13.))
                                 .text_color(rgba(t.text_primary))
                                 .child(styled),
                         )
@@ -5389,7 +5695,7 @@ impl RootView {
                             .left(px(0.))
                             .right(px(0.))
                             .top(px(y))
-                            .h(px(GS_DIVIDER_H))
+                            .h(rem(GS_DIVIDER_H))
                             .flex()
                             .items_center()
                             .child(div().w_full().h(px(1.)).bg(rgba(t.border_subtle)))
@@ -5424,7 +5730,7 @@ impl RootView {
                             .left(px(0.))
                             .right(px(0.))
                             .top(px(y))
-                            .h(px(GS_PDF_LINE_H))
+                            .h(rem(GS_PDF_LINE_H))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -5450,9 +5756,9 @@ impl RootView {
                             })
                             .child(
                                 div()
-                                    .w(px(68.))
+                                    .w(rem(68.))
                                     .flex_shrink_0()
-                                    .pr(px(12.))
+                                    .pr(rem(12.))
                                     .flex()
                                     .justify_end()
                                     .font_family(crate::theme::FONT_MONO)
@@ -5464,11 +5770,11 @@ impl RootView {
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .pr(px(16.))
+                                    .pr(rem(16.))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .font_family(crate::theme::FONT_TEXT)
-                                    .text_size(px(13.))
+                                    .text_size(rem(13.))
                                     .text_color(rgba(t.text_primary))
                                     .child(styled),
                             )
@@ -5479,20 +5785,73 @@ impl RootView {
             }
         }
 
-        // Thin scrollbar thumb when results exceed the viewport height.
+        // Zed-style flush vertical scrollbar identical to text files.
+        let active_match_y = gs
+            .match_locs
+            .get(current_match)
+            .and_then(|loc| gs.row_y.get(loc.row_idx))
+            .map(|&ry| {
+                let frac = ((ry * scale) / total_height.max(1.0)).clamp(0.0, 1.0);
+                (frac * viewport_h.max(1.0)).min((viewport_h - 2.0).max(0.0))
+            });
         let scrollbar = (total_height > viewport_h + 1.0).then(|| {
             let track_h = viewport_h.max(1.0);
-            let thumb_h = ((track_h / total_height) * track_h).clamp(28.0, track_h);
+            let thumb_h = ((track_h / total_height) * track_h).clamp(24.0 * scale, track_h);
             let max_scroll = (total_height - track_h).max(1.0);
             let thumb_top = (scroll_y / max_scroll) * (track_h - thumb_h);
+            let r_hover = root.clone();
+            let r_click = root.clone();
             div()
+                .id("global-search-scrollbar")
                 .absolute()
-                .right(px(3.))
-                .top(px(thumb_top))
-                .w(px(6.))
-                .h(px(thumb_h))
-                .rounded(px(3.))
-                .bg(rgba(with_alpha(t.text_faint, 0.45)))
+                .top(px(0.))
+                .bottom(px(0.))
+                .right(px(0.))
+                .w(px(8.))
+                .cursor_pointer()
+                .on_hover(move |hovered, _, cx| {
+                    let _ = r_hover.update(cx, |this, cx| {
+                        let next = *hovered;
+                        if this.scrollbar_hovered != next {
+                            this.scrollbar_hovered = next;
+                            cx.notify();
+                        }
+                    });
+                })
+                .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                    let _ = r_click.update(cx, |this, cx| {
+                        let top_chrome = (TOP_BAR_HEIGHT + TOOLBAR_HEIGHT) * this.ui_scale;
+                        let rel_y = (ev.position.y.as_f32() - top_chrome).clamp(0.0, track_h);
+                        let frac = ((rel_y - thumb_h * 0.5) / (track_h - thumb_h).max(1.0))
+                            .clamp(0.0, 1.0);
+                        if let Some(gs) = this.active_global_search_mut() {
+                            gs.scroll_y = frac * max_scroll;
+                            cx.notify();
+                        }
+                    });
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(0.))
+                        .right(px(0.))
+                        .top(px(thumb_top))
+                        .h(px(thumb_h))
+                        .bg(rgba(t.text_secondary))
+                        .opacity(if self.scrollbar_hovered { 0.30 } else { 0.16 }),
+                )
+                .when_some(active_match_y, |el, my| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .right(px(0.))
+                            .top(px(my))
+                            .h(px(2.))
+                            .bg(rgba(t.accent)),
+                    )
+                })
         });
 
         let root_wheel = root.clone();
@@ -5550,23 +5909,48 @@ impl RootView {
             let Some(path) = image_path.as_deref() else { unreachable!("pdf viewer requires a file path"); };
             return self.render_pdf_preview(path, root, window, cx);
         }
-        let is_svg_split =
-            image_path.as_deref().is_some_and(svg_view::is_svg_path) && self.svg_split_view;
+        let t = *crate::theme::active(cx);
+        let is_svg_split = (image_path.as_deref().is_some_and(svg_view::is_svg_path)
+            && self.svg_split_view)
+            || (image_path.as_deref().is_some_and(typst_view::is_typst_path)
+                && self.typst_split_view);
         let svg_split_pane: Option<gpui::AnyElement> = if is_svg_split {
             if let Some(id) = tab_id {
-                let raw_svg = self
-                    .editors
-                    .get(&id)
-                    .map(|e| e.text_string())
-                    .unwrap_or_default();
-                Some(self.render_svg_preview_pane(id, &raw_svg, cx))
+                if image_path.as_deref().is_some_and(typst_view::is_typst_path) {
+                    self.schedule_typst_compile(
+                        id,
+                        image_path.clone(),
+                        t.bg_canvas,
+                        t.text_primary,
+                        cx,
+                    );
+                    let (left_occ, right_occ) = self.dock_occupancy();
+                    let full_col =
+                        (window.viewport_size().width.as_f32() - left_occ - right_occ).max(0.0);
+                    let right_w = (full_col - geo.col_w - 1.0).max(240.0);
+                    Some(typst_view::render_typst_preview_pane(
+                        self.typst_compiled_doc.as_ref(),
+                        right_w,
+                        self.typst_selection,
+                        self.typst_error_copied,
+                        self.typst_page_bounds.clone(),
+                        root.clone(),
+                        &t,
+                    ))
+                } else {
+                    let raw = self
+                        .editors
+                        .get(&id)
+                        .map(|e| e.text_string())
+                        .unwrap_or_default();
+                    Some(self.render_svg_preview_pane(id, &raw, cx))
+                }
             } else {
                 None
             }
         } else {
             None
         };
-        let t = *crate::theme::active(cx);
         let is_dark = crate::theme::mode(cx) == ThemeMode::Dark;
         let active_path = image_path.unwrap_or_default();
         let is_code = is_code_path(&active_path);
@@ -5582,8 +5966,13 @@ impl RootView {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        let scale = self.ui_scale;
+        let font_sz = PREVIEW_FONT_SIZE * scale;
+        let line_h = PREVIEW_LINE_HEIGHT * scale;
+        let top_pad = PREVIEW_TOP_PAD * scale;
+        let caret_h = CARET_HEIGHT * scale;
         let show_line_numbers = self.line_numbers && is_code;
-        let gutter_width = if show_line_numbers { LINE_NUMBER_GUTTER_WIDTH } else { 0.0 };
+        let gutter_width = if show_line_numbers { LINE_NUMBER_GUTTER_WIDTH * scale } else { 0.0 };
 
         let ed = tab_id.and_then(|id| self.editors.get(&id));
         let has_selection = ed.is_some_and(|e| e.selection_range().is_some());
@@ -5605,17 +5994,20 @@ impl RootView {
         } else {
             0
         };
-        let total_rows = left_total_rows.max(right_total_rows).max(1);
+        let total_rows = left_total_rows
+            .max(right_total_rows)
+            .max(self.scroll_content_rows)
+            .max(1);
 
         // Scrollbar geometry (Zed-style: thick low-opacity thumb + a 2px
         // accent line at the cursor row).
         let view_h = Self::viewport_h(window);
-        let total_h = content_height_for_rows(total_rows);
+        let total_h = content_height_for_rows(total_rows, scale);
         let offset = self.scroll_offset.min((total_h - view_h).max(0.0));
-        let start_row = (offset / PREVIEW_LINE_HEIGHT).floor() as usize;
-        let visible_count = (view_h / PREVIEW_LINE_HEIGHT).ceil() as usize + 2;
+        let start_row = (offset / line_h).floor() as usize;
+        let visible_count = (view_h / line_h).ceil() as usize + 2;
         let end_row = (start_row + visible_count).min(left_total_rows);
-        let top_offset = offset - start_row as f32 * PREVIEW_LINE_HEIGHT;
+        let top_offset = offset - start_row as f32 * line_h;
         let show_scroll = total_h > view_h;
         let max_x = if geo.measure == f32::MAX {
             (self.scroll_x_content_w - geo.text_width).max(0.0)
@@ -5679,7 +6071,7 @@ impl RootView {
             cur_line.min(total_rows - 1)
         };
         let cursor_y = if show_scroll && total_h > 0.0 {
-            ((cursor_row_idx as f32 * PREVIEW_LINE_HEIGHT + PREVIEW_LINE_HEIGHT / 2.0) / total_h)
+            ((cursor_row_idx as f32 * line_h + line_h / 2.0) / total_h)
                 * track_h
         } else {
             0.0
@@ -5721,6 +6113,67 @@ impl RootView {
             }
         };
 
+        let code_indent_width = if is_code {
+            ed.map(|e| detect_indent_width(e, &preview_ext)).unwrap_or(4)
+        } else {
+            4
+        };
+        let indent_step_px = if is_code {
+            let space_w = measure_text(
+                window,
+                " ",
+                primary_hsla,
+                font_sz,
+                FontWeight::NORMAL,
+                crate::theme::FONT_MONO,
+            );
+            space_w * code_indent_width as f32
+        } else {
+            0.0
+        };
+        let line_indent_levels = |ed: &EditorState, line_idx: usize, iw: usize| -> usize {
+            let leading_cols = |s: &str| -> Option<usize> {
+                let mut cols = 0usize;
+                for ch in s.chars() {
+                    match ch {
+                        ' ' => cols += 1,
+                        '\t' => cols += iw,
+                        _ => return Some(cols / iw),
+                    }
+                }
+                None // blank / whitespace-only line
+            };
+            if line_idx >= ed.len_lines() {
+                return 0;
+            }
+            if let Some(lvl) = leading_cols(&ed.line_text(line_idx)) {
+                return lvl;
+            }
+            // Blank line: bridge smoothly between nearest non-blank lines above and below.
+            let mut above = 0usize;
+            for back in 1..=64 {
+                if line_idx < back {
+                    break;
+                }
+                if let Some(lvl) = leading_cols(&ed.line_text(line_idx - back)) {
+                    above = lvl;
+                    break;
+                }
+            }
+            let mut below = 0usize;
+            let total = ed.len_lines();
+            for fwd in 1..=64 {
+                if line_idx + fwd >= total {
+                    break;
+                }
+                if let Some(lvl) = leading_cols(&ed.line_text(line_idx + fwd)) {
+                    below = lvl;
+                    break;
+                }
+            }
+            above.min(below)
+        };
+
         let mut visible_rows: Vec<VisibleRow> = Vec::with_capacity(end_row.saturating_sub(start_row));
         if let Some(ed) = ed {
             // O(log F) lookup of fenced code block state before the first visible line.
@@ -5740,6 +6193,7 @@ impl RootView {
             let mut cached_line_text = String::new();
             let mut cached_spans: Vec<(u32, usize, usize)> = Vec::new();
             let mut cached_sel_bytes: Option<(usize, usize)> = None;
+            let mut cached_indent_guides: usize = 0;
             let mut cached_in_code_block = in_code_block;
             let mut cached_code_lang = code_block_lang.clone();
             let mut caret_placed = false;
@@ -5761,6 +6215,11 @@ impl RootView {
                         ed.line_text(buffer_line)
                     } else {
                         String::new()
+                    };
+                    cached_indent_guides = if is_code {
+                        line_indent_levels(ed, buffer_line, code_indent_width)
+                    } else {
+                        0
                     };
                     if md_mode != MarkdownViewMode::Plain {
                         if markdown::is_fence_line(&cached_line_text) {
@@ -5833,7 +6292,7 @@ impl RootView {
                             window,
                             row_slice,
                             primary_hsla,
-                            PREVIEW_FONT_SIZE,
+                            font_sz,
                             FontWeight::NORMAL,
                             if is_code || in_code_block {
                                 crate::theme::FONT_MONO
@@ -5851,7 +6310,7 @@ impl RootView {
                             .map(|sh| sh.x_for_index(rel).as_f32())
                             .unwrap_or(0.0);
                         caret_placed = true;
-                        Some((x, (PREVIEW_FONT_SIZE + 4.0).min(PREVIEW_LINE_HEIGHT - 2.0)))
+                        Some((x, (font_sz + 4.0 * scale).min(line_h - 2.0)))
                     } else {
                         None
                     };
@@ -5875,6 +6334,7 @@ impl RootView {
                     code_lang: cached_code_lang.clone(),
                     caret,
                     sel_px,
+                    indent_guides: if row_rs == 0 { cached_indent_guides } else { 0 },
                 });
             }
         } else {
@@ -5887,8 +6347,9 @@ impl RootView {
                 is_last_wrap_row: true,
                 in_code_block: false,
                 code_lang: None,
-                caret: Some((0.0, CARET_HEIGHT)),
+                caret: Some((0.0, caret_h)),
                 sel_px: None,
+                indent_guides: 0,
             });
         }
 
@@ -5936,8 +6397,8 @@ impl RootView {
                                 &cached_full,
                                 kind,
                                 is_first,
-                                PREVIEW_LINE_HEIGHT,
-                                PREVIEW_FONT_SIZE,
+                                line_h,
+                                font_sz,
                                 self.md_font.family(),
                                 &t,
                             ));
@@ -5984,7 +6445,7 @@ impl RootView {
                     } else {
                         None
                     };
-                    elements.push(markdown::render_markdown_wrapped_row(
+                    let row_el = markdown::render_markdown_wrapped_row(
                         row_slice,
                         rs,
                         &cached_full,
@@ -5993,13 +6454,45 @@ impl RootView {
                         fence_lang.as_deref(),
                         is_dark,
                         q_pos,
-                        PREVIEW_LINE_HEIGHT,
-                        PREVIEW_FONT_SIZE,
+                        line_h,
+                        font_sz,
                         self.md_font.family(),
                         false,
                         &t,
                         task_checkbox,
-                    ));
+                    );
+                    let is_sel = self.md_preview_sel.is_some_and(|(a, b, _)| {
+                        let (lo, hi) = (a.min(b), a.max(b));
+                        buf_line >= lo && buf_line <= hi
+                    });
+                    let r_down = root.clone();
+                    let r_move = root.clone();
+                    elements.push(
+                        div()
+                            .w_full()
+                            .rounded(px(3.))
+                            .cursor_text()
+                            .bg(rgba(if is_sel { t.selection } else { 0x00000000 }))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = r_down.update(cx, |root, cx| {
+                                    root.md_preview_sel = Some((buf_line, buf_line, true));
+                                    cx.notify();
+                                });
+                                cx.stop_propagation();
+                            })
+                            .on_mouse_move(move |_, _, cx| {
+                                let _ = r_move.update(cx, |root, cx| {
+                                    if let Some((_, cur, dragging)) = &mut root.md_preview_sel {
+                                        if *dragging && *cur != buf_line {
+                                            *cur = buf_line;
+                                            cx.notify();
+                                        }
+                                    }
+                                });
+                            })
+                            .child(row_el)
+                            .into_any_element(),
+                    );
                 }
                 Some(elements)
             } else {
@@ -6091,13 +6584,13 @@ impl RootView {
                                         .absolute()
                                         .left(px(preview_text_left(geo) - gutter_width))
                                         .top_0()
-                                        .pt(px(PREVIEW_TOP_PAD))
+                                        .pt(px(top_pad))
                                         .w(px(gutter_width))
                                         .flex()
                                         .flex_col()
                                         .items_end()
-                                        .pr(px(24.))
-                                        .pl(px(8.))
+                                        .pr(rem(24.))
+                                        .pl(rem(8.))
                                         .children(visible_rows.iter().map(|row| {
                                             let label = if row.is_first_wrap_row {
                                                 (row.buffer_line + 1).to_string()
@@ -6105,7 +6598,7 @@ impl RootView {
                                                 String::new()
                                             };
                                             div()
-                                                .h(px(PREVIEW_LINE_HEIGHT))
+                                                .h(px(line_h))
                                                 .flex()
                                                 .items_center()
                                                 .justify_end()
@@ -6127,7 +6620,7 @@ impl RootView {
                                             .ml(px(-offset_x))
                                             .flex()
                                             .flex_col()
-                                            .pt(px(PREVIEW_TOP_PAD))
+                                            .pt(px(top_pad))
                                             .children(visible_rows.into_iter().map(|row| {
                                         // In Stacked (live preview) mode, render
                                         // every non-active, unselected Markdown
@@ -6152,8 +6645,8 @@ impl RootView {
                                                     &full_line,
                                                     t_kind,
                                                     row.is_first_wrap_row,
-                                                    PREVIEW_LINE_HEIGHT,
-                                                    PREVIEW_FONT_SIZE,
+                                                    line_h,
+                                                    font_sz,
                                                     self.md_font.family(),
                                                     &t,
                                                 );
@@ -6242,8 +6735,8 @@ impl RootView {
                                                 row.code_lang.as_deref(),
                                                 is_dark,
                                                 q_pos,
-                                                PREVIEW_LINE_HEIGHT,
-                                                PREVIEW_FONT_SIZE,
+                                                line_h,
+                                                font_sz,
                                                 self.md_font.family(),
                                                 false,
                                                 &t,
@@ -6260,7 +6753,7 @@ impl RootView {
                                         div()
                                             .relative()
                                             .w_full()
-                                            .h(px(PREVIEW_LINE_HEIGHT))
+                                            .h(px(line_h))
                                             .flex()
                                             .flex_row()
                                             .items_center()
@@ -6273,7 +6766,7 @@ impl RootView {
                                             } else {
                                                 crate::theme::FONT_TEXT
                                             })
-                                            .text_size(px(PREVIEW_FONT_SIZE))
+                                            .text_size(px(font_sz))
                                             .font_weight(FontWeight::NORMAL)
                                             .text_color(rgba(t.text_primary))
                                             .when_some(row.sel_px, |r, range| {
@@ -6288,6 +6781,17 @@ impl RootView {
                                                         .bg(rgba(t.selection)),
                                                 )
                                             })
+                                            .when(row.indent_guides > 0 && indent_step_px > 0.0, |r| {
+                                                r.children((0..row.indent_guides).map(|k| {
+                                                    div()
+                                                        .absolute()
+                                                        .left(px(k as f32 * indent_step_px))
+                                                        .top(px(0.))
+                                                        .w(px(1.))
+                                                        .h_full()
+                                                        .bg(rgba(t.border_subtle))
+                                                }))
+                                            })
                                             .child(styled)
                                             .when_some(
                                                 row.caret.filter(|_| show_caret),
@@ -6297,7 +6801,7 @@ impl RootView {
                                                             .absolute()
                                                             .left(px(x))
                                                             .top(px(
-                                                                (PREVIEW_LINE_HEIGHT - h)
+                                                                (line_h - h)
                                                                     / 2.0,
                                                             ))
                                                             .w(px(1.5))
@@ -6326,7 +6830,7 @@ impl RootView {
                                         .w(px(right_w))
                                         .flex()
                                         .flex_col()
-                                        .pt(px(PREVIEW_TOP_PAD))
+                                        .pt(px(top_pad))
                                         .px(px(MIN_COLUMN_MARGIN))
                                         .cursor_default()
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -6536,6 +7040,7 @@ impl RootView {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(16.0 * self.ui_scale));
         let t = *crate::theme::active(cx);
         let root = cx.entity().downgrade();
 
@@ -6632,7 +7137,7 @@ impl Render for RootView {
                     window,
                     s,
                     color,
-                    PREVIEW_FONT_SIZE,
+                    PREVIEW_FONT_SIZE * self.ui_scale,
                     FontWeight::NORMAL,
                     active_font_family,
                 );
@@ -6686,7 +7191,7 @@ impl Render for RootView {
                                 window,
                                 s,
                                 color,
-                                PREVIEW_FONT_SIZE,
+                                PREVIEW_FONT_SIZE * self.ui_scale,
                                 FontWeight::NORMAL,
                                 active_font_family,
                             )
@@ -6821,6 +7326,26 @@ impl Render for RootView {
                                     continue;
                                 }
                             }
+                            if !in_fence {
+                                if let Some(latex) = super::math::parse_display_math_line(&text) {
+                                    let slots = if latex.contains("\\frac")
+                                        || latex.contains("\\dfrac")
+                                        || latex.contains("\\int")
+                                        || latex.contains("\\sum")
+                                        || latex.contains("\\prod")
+                                        || latex.contains("\\sqrt")
+                                    {
+                                        3
+                                    } else {
+                                        2
+                                    };
+                                    rows.push((line_no, 0, text.len()));
+                                    for _ in 1..slots {
+                                        rows.push((line_no, text.len(), text.len()));
+                                    }
+                                    continue;
+                                }
+                            }
                             let trimmed = text.trim_start();
                             let line_measure = if in_fence {
                                 (right_measure - 20.0).max(60.0)
@@ -6863,7 +7388,7 @@ impl Render for RootView {
                                         window,
                                         s,
                                         color,
-                                        PREVIEW_FONT_SIZE,
+                                        PREVIEW_FONT_SIZE * self.ui_scale,
                                         FontWeight::NORMAL,
                                         active_font_family,
                                     )
@@ -6890,15 +7415,50 @@ impl Render for RootView {
 
         let pdf_can_undo = self.pdf_can_undo();
         let pdf_can_redo = self.pdf_can_redo();
+        let is_stacked_md = self.active_is_markdown()
+            && self.markdown_mode == MarkdownViewMode::Stacked;
         let active_ed = active_text_tab_id.and_then(|id| {
             self.editors.entry(id).or_insert_with(EditorState::new);
             self.editors.get(&id)
         });
         let can_undo = active_ed.is_some_and(|ed| ed.can_undo()) || pdf_can_undo;
         let can_redo = active_ed.is_some_and(|ed| ed.can_redo()) || pdf_can_redo;
+        let stacked_math_extra = if is_stacked_md {
+            active_ed
+                .map(|ed| {
+                    let mut extra = 0usize;
+                    let mut in_fence = false;
+                    for i in 0..ed.len_lines() {
+                        let line = ed.line_text(i);
+                        if markdown::is_fence_line(&line) {
+                            in_fence = !in_fence;
+                            continue;
+                        }
+                        if !in_fence {
+                            if let Some(latex) = super::math::parse_display_math_line(&line) {
+                                extra += if latex.contains("\\frac")
+                                    || latex.contains("\\dfrac")
+                                    || latex.contains("\\int")
+                                    || latex.contains("\\sum")
+                                    || latex.contains("\\prod")
+                                    || latex.contains("\\sqrt")
+                                {
+                                    2
+                                } else {
+                                    1
+                                };
+                            }
+                        }
+                    }
+                    extra
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let left_rows = match (&wrap_cache, active_ed) {
-            (Some(wrap), _) => wrap.rows.len(),
-            (None, Some(ed)) => ed.len_lines(),
+            (Some(wrap), _) => wrap.rows.len() + stacked_math_extra,
+            (None, Some(ed)) => ed.len_lines() + stacked_math_extra,
             (None, None) => 0,
         };
         let right_rows = split_wrap_cache
@@ -6914,7 +7474,7 @@ impl Render for RootView {
             width: sidebar_width,
             header: Some(
                 div()
-                    .h(px(TOP_BAR_HEIGHT))
+                    .h(rem(TOP_BAR_HEIGHT))
                     .bg(rgba(t.bg_canvas))
                     .border_b_1()
                     .border_color(rgba(t.border_subtle))
@@ -6958,6 +7518,12 @@ impl Render for RootView {
                 if let Some(sel) = &mut this.pdf_selection {
                     sel.dragging = false;
                 }
+                if let Some(sel) = &mut this.typst_selection {
+                    sel.dragging = false;
+                }
+                if let Some(sel) = &mut this.md_preview_sel {
+                    sel.2 = false;
+                }
                 this.end_tab_reorder(cx);
                 this.end_pdf_page_reorder(window, cx);
                 this.end_drag(cx);
@@ -6970,7 +7536,7 @@ impl Render for RootView {
                 this.image_drag = None;
                 cx.notify();
             }))
-            .child(div().h(px(TOP_BAR_HEIGHT)).flex_shrink_0())
+            .child(div().h(rem(TOP_BAR_HEIGHT)).flex_shrink_0())
             // Middle row: docks flank the tab bar + preview column, and
             // span exactly that height (below top bar, above bottom bar).
             .child(
@@ -7040,7 +7606,7 @@ impl Render for RootView {
                     .top(px(0.))
                     .left(px(0.))
                     .right(px(0.))
-                    .h(px(TOP_BAR_HEIGHT))
+                    .h(rem(TOP_BAR_HEIGHT))
                     .child(TopBar {
                         root: root.clone(),
                         menu_open: self.menu_open,
@@ -7062,7 +7628,7 @@ impl Render for RootView {
                 d.child(
                     div()
                         .absolute()
-                        .top(px(TOP_BAR_HEIGHT))
+                        .top(rem(TOP_BAR_HEIGHT))
                         .bottom(px(0.))
                         .left(px(0.))
                         .right(px(0.))
@@ -7104,13 +7670,13 @@ impl Render for RootView {
                         })
                         .child(
                             div()
-                                .w(px(420.)).rounded(px(20.))
+                                .w(rem(420.)).rounded(rem(20.))
                                 .bg(rgba(t.bg_canvas)).border_1().border_color(rgba(t.border_subtle))
-                                .p(px(10.)).flex().flex_col().gap(px(8.))
+                                .p(rem(10.)).flex().flex_col().gap(rem(8.))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(div().child(format!("Do you want to save changes to \"{}\"?", file_name)))
+                                .child(div().text_sm().child(format!("Do you want to save changes to \"{}\"?", file_name)))
                                 .child(
-                                    div().flex().flex_row().gap(px(8.))
+                                    div().flex().flex_row().gap(rem(8.))
                                         .child(modal_button(t, "Save", true, move |cx| {
                                             let _ = shell_save.update(cx, |root, cx| {
                                                 if let Some(i) = root.tabs.iter().position(|t| t.id == id) { root.active_tab = i; }
@@ -7168,9 +7734,9 @@ impl Render for RootView {
                             })
                             .child(
                                 div()
-                                    .w(px(620.))
-                                    .h(px(410.))
-                                    .rounded(px(12.))
+                                    .w(rem(620.))
+                                    .h(rem(410.))
+                                    .rounded(rem(12.))
                                     .bg(rgba(t.bg_canvas))
                                     .border_1()
                                     .border_color(rgba(t.border_strong))
@@ -7181,19 +7747,19 @@ impl Render for RootView {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .child(
                                         div()
-                                            .w(px(168.))
+                                            .w(rem(168.))
                                             .h_full()
                                             .bg(rgba(t.bg_sunken))
                                             .border_r_1()
                                             .border_color(rgba(t.border_subtle))
                                             .flex()
                                             .flex_col()
-                                            .p(px(12.))
-                                            .gap(px(4.))
+                                            .p(rem(12.))
+                                            .gap(rem(4.))
                                             .child(
                                                 div()
-                                                    .px(px(8.))
-                                                    .pb(px(6.))
+                                                    .px(rem(8.))
+                                                    .pb(rem(6.))
                                                     .text_xs()
                                                     .font_weight(WEIGHT_MEDIUM)
                                                     .text_color(rgba(t.text_faint))
@@ -7210,8 +7776,8 @@ impl Render for RootView {
                                             .flex_col()
                                             .child(
                                                 div()
-                                                    .px(px(20.))
-                                                    .py(px(14.))
+                                                    .px(rem(20.))
+                                                    .py(rem(14.))
                                                     .border_b_1()
                                                     .border_color(rgba(t.border_subtle))
                                                     .flex()
@@ -7228,9 +7794,9 @@ impl Render for RootView {
                                                     .child(
                                                         div()
                                                             .id("settings-close")
-                                                            .w(px(24.))
-                                                            .h(px(24.))
-                                                            .rounded(px(6.))
+                                                            .w(rem(24.))
+                                                            .h(rem(24.))
+                                                            .rounded(rem(6.))
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
@@ -7250,26 +7816,26 @@ impl Render for RootView {
                                             .child(
                                                 div()
                                                     .flex_1()
-                                                    .px(px(20.))
-                                                    .py(px(14.))
+                                                    .px(rem(20.))
+                                                    .py(rem(14.))
                                                     .flex()
                                                     .flex_col()
                                                     .when(tab == 0, |c| {
                                                         c.child(
                                                             div()
-                                                                .py(px(12.))
+                                                                .py(rem(12.))
                                                                 .border_b_1()
                                                                 .border_color(rgba(t.border_color))
                                                                 .flex()
                                                                 .flex_row()
                                                                 .items_center()
                                                                 .justify_between()
-                                                                .gap(px(16.))
+                                                                .gap(rem(16.))
                                                                 .child(
                                                                     div()
                                                                         .flex()
                                                                         .flex_col()
-                                                                        .gap(px(2.))
+                                                                        .gap(rem(2.))
                                                                         .child(
                                                                             div()
                                                                                 .text_sm()
@@ -7286,20 +7852,20 @@ impl Render for RootView {
                                                                 )
                                                                 .child(
                                                                     div()
-                                                                        .p(px(2.))
-                                                                        .rounded(px(8.))
+                                                                        .p(rem(2.))
+                                                                        .rounded(rem(8.))
                                                                         .bg(rgba(t.bg_sunken))
                                                                         .border_1()
                                                                         .border_color(rgba(t.border_color))
                                                                         .flex()
                                                                         .flex_row()
-                                                                        .gap(px(2.))
+                                                                        .gap(rem(2.))
                                                                         .child(
                                                                             div()
                                                                                 .id("settings-theme-light")
-                                                                                .px(px(12.))
-                                                                                .py(px(4.))
-                                                                                .rounded(px(6.))
+                                                                                .px(rem(12.))
+                                                                                .py(rem(4.))
+                                                                                .rounded(rem(6.))
                                                                                 .cursor_pointer()
                                                                                 .text_xs()
                                                                                 .font_weight(WEIGHT_MEDIUM)
@@ -7317,9 +7883,9 @@ impl Render for RootView {
                                                                         .child(
                                                                             div()
                                                                                 .id("settings-theme-dark")
-                                                                                .px(px(12.))
-                                                                                .py(px(4.))
-                                                                                .rounded(px(6.))
+                                                                                .px(rem(12.))
+                                                                                .py(rem(4.))
+                                                                                .rounded(rem(6.))
                                                                                 .cursor_pointer()
                                                                                 .text_xs()
                                                                                 .font_weight(WEIGHT_MEDIUM)
@@ -7336,6 +7902,126 @@ impl Render for RootView {
                                                                         ),
                                                                 ),
                                                         )
+                                                        .child({
+                                                            let shell_dec = shell.clone();
+                                                            let shell_reset = shell.clone();
+                                                            let shell_inc = shell.clone();
+                                                            let cur_scale = self.ui_scale;
+                                                            let scale_pct = (cur_scale * 100.0).round() as i32;
+                                                            div()
+                                                                .py(crate::theme::rem(12.))
+                                                                .border_b_1()
+                                                                .border_color(rgba(t.border_color))
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(crate::theme::rem(16.))
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .flex_col()
+                                                                        .gap(crate::theme::rem(2.))
+                                                                        .child(
+                                                                            div()
+                                                                                .text_sm()
+                                                                                .font_weight(WEIGHT_MEDIUM)
+                                                                                .text_color(rgba(t.text_primary))
+                                                                                .child("UI Scale"),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(rgba(t.text_secondary))
+                                                                                .child("Scale interface controls, icons, and text (75% – 150%)."),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .p(crate::theme::rem(2.))
+                                                                        .rounded(crate::theme::rem(8.))
+                                                                        .bg(rgba(t.bg_sunken))
+                                                                        .border_1()
+                                                                        .border_color(rgba(t.border_color))
+                                                                        .flex()
+                                                                        .flex_row()
+                                                                        .items_center()
+                                                                        .gap(crate::theme::rem(2.))
+                                                                        .child(
+                                                                            div()
+                                                                                .id("settings-scale-dec")
+                                                                                .w(crate::theme::rem(24.))
+                                                                                .h(crate::theme::rem(22.))
+                                                                                .rounded(crate::theme::rem(6.))
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_center()
+                                                                                .cursor_pointer()
+                                                                                .text_xs()
+                                                                                .font_weight(WEIGHT_MEDIUM)
+                                                                                .text_color(rgba(if cur_scale <= 0.76 {
+                                                                                    t.text_faint
+                                                                                } else {
+                                                                                    t.text_primary
+                                                                                }))
+                                                                                .hover(|s| s.bg(rgba(t.bg_hover)))
+                                                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                                                    let _ = shell_dec.update(cx, |root, cx| {
+                                                                                        root.set_ui_scale(root.ui_scale - 0.05, cx);
+                                                                                    });
+                                                                                })
+                                                                                .child("−"),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .id("settings-scale-reset")
+                                                                                .min_w(crate::theme::rem(44.))
+                                                                                .h(crate::theme::rem(22.))
+                                                                                .px(crate::theme::rem(6.))
+                                                                                .rounded(crate::theme::rem(6.))
+                                                                                .bg(rgba(t.bg_canvas))
+                                                                                .hover(|s| s.bg(rgba(t.bg_hover)))
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_center()
+                                                                                .cursor_pointer()
+                                                                                .text_xs()
+                                                                                .font_weight(WEIGHT_MEDIUM)
+                                                                                .text_color(rgba(t.text_primary))
+                                                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                                                    let _ = shell_reset.update(cx, |root, cx| {
+                                                                                        root.set_ui_scale(1.0, cx);
+                                                                                    });
+                                                                                })
+                                                                                .child(format!("{scale_pct}%")),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .id("settings-scale-inc")
+                                                                                .w(crate::theme::rem(24.))
+                                                                                .h(crate::theme::rem(22.))
+                                                                                .rounded(crate::theme::rem(6.))
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_center()
+                                                                                .cursor_pointer()
+                                                                                .text_xs()
+                                                                                .font_weight(WEIGHT_MEDIUM)
+                                                                                .text_color(rgba(if cur_scale >= 1.49 {
+                                                                                    t.text_faint
+                                                                                } else {
+                                                                                    t.text_primary
+                                                                                }))
+                                                                                .hover(|s| s.bg(rgba(t.bg_hover)))
+                                                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                                                    let _ = shell_inc.update(cx, |root, cx| {
+                                                                                        root.set_ui_scale(root.ui_scale + 0.05, cx);
+                                                                                    });
+                                                                                })
+                                                                                .child("+"),
+                                                                        ),
+                                                                )
+                                                        })
                                                         .child(settings_toggle(
                                                             t,
                                                             shell.clone(),

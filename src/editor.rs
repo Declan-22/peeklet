@@ -195,11 +195,13 @@ impl EditorState {
     // ----- selection -----
     /// Normalized (min, max) selected char range, if any.
     pub fn selection_range(&self) -> Option<(usize, usize)> {
-        let anchor = self.sel_anchor?;
-        if anchor == self.cursor {
+        let len = self.len_chars();
+        let anchor = self.sel_anchor?.min(len);
+        let cursor = self.cursor.min(len);
+        if anchor == cursor {
             return None;
         }
-        Some((anchor.min(self.cursor), anchor.max(self.cursor)))
+        Some((anchor.min(cursor), anchor.max(cursor)))
     }
 
     /// Drop any selection (used by future mouse handling).
@@ -215,8 +217,10 @@ impl EditorState {
 
     pub fn select_char_range(&mut self, start: usize, end: usize) {
         let max = self.len_chars();
-        self.sel_anchor = Some(start.min(max));
-        self.cursor = end.min(max);
+        let s = start.min(max);
+        let e = end.min(max);
+        self.sel_anchor = if s == e { None } else { Some(s) };
+        self.cursor = e;
     }
 
     pub fn byte_to_char(&self, byte_idx: usize) -> usize {
@@ -283,7 +287,12 @@ impl EditorState {
 
     /// Remove the selected range without committing (callers commit first).
     fn remove_range(&mut self, a: usize, b: usize) {
-        self.text.remove(a..b);
+        let len = self.len_chars();
+        let a = a.min(len);
+        let b = b.min(len);
+        if a < b {
+            self.text.remove(a..b);
+        }
         self.cursor = a;
         self.sel_anchor = None;
     }
@@ -313,7 +322,10 @@ impl EditorState {
         self.commit();
         if let Some((a, b)) = self.selection_range() {
             self.remove_range(a, b);
+        } else {
+            self.sel_anchor = None;
         }
+        self.cursor = self.cursor.min(self.len_chars());
         self.text.insert(self.cursor, s);
         self.cursor += s.chars().count();
     }
@@ -350,12 +362,13 @@ impl EditorState {
     }
 
     pub fn backspace(&mut self) {
-        if self.selection_range().is_some() {
+        if let Some((a, b)) = self.selection_range() {
             self.commit();
-            let (a, b) = self.selection_range().unwrap();
             self.remove_range(a, b);
             return;
         }
+        self.sel_anchor = None;
+        self.cursor = self.cursor.min(self.len_chars());
         if self.cursor == 0 {
             return;
         }
@@ -365,12 +378,13 @@ impl EditorState {
     }
 
     pub fn delete_forward(&mut self) {
-        if self.selection_range().is_some() {
+        if let Some((a, b)) = self.selection_range() {
             self.commit();
-            let (a, b) = self.selection_range().unwrap();
             self.remove_range(a, b);
             return;
         }
+        self.sel_anchor = None;
+        self.cursor = self.cursor.min(self.len_chars());
         if self.cursor >= self.len_chars() {
             return;
         }
@@ -616,6 +630,18 @@ mod tests {
         ed.move_left(false);
         assert_eq!(ed.selection_range(), None);
         assert_eq!(ed.cursor(), 3);
+    }
+
+    #[test]
+    fn backspace_after_empty_selection_anchor_never_panics() {
+        let mut ed = EditorState::new();
+        ed.set_text("abc");
+        // Empty anchor at end of buffer (previously caused out-of-bounds panic on 2nd backspace).
+        ed.select_char_range(3, 3);
+        ed.backspace();
+        ed.backspace();
+        assert_eq!(ed.text_string(), "a");
+        assert_eq!(ed.cursor(), 1);
     }
 
     #[test]

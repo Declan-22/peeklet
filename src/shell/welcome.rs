@@ -54,11 +54,7 @@ impl RootView {
                     cx.spawn(async move |cx| {
                         let path = cx
                             .background_executor()
-                            .spawn(async {
-                                rfd::FileDialog::new()
-                                    .add_filter("Supported files", ACCEPTED_FILE_EXTENSIONS)
-                                    .pick_file()
-                            })
+                            .spawn(async { super::root::open_file_dialog().pick_file() })
                             .await;
                         if let Some(path) = path {
                             let _ = root.update(cx, |root, cx| {

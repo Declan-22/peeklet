@@ -15,7 +15,7 @@ use super::panels::{
 use super::root::{ProjectEntry, RootView};
 use super::syntax::is_code_path;
 use super::tooltip::render_anchored_tooltip;
-use crate::theme::{ThemeMode, WEIGHT_MEDIUM, lerp_rgb, with_alpha};
+use crate::theme::{ThemeMode, WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
 
 pub const DOCK_DEFAULT_WIDTH: f32 = 240.0;
 pub const DOCK_HANDLE_WIDTH: f32 = 10.0;
@@ -181,19 +181,19 @@ impl DockView {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .px(px(18.))
-                .gap(px(6.))
+                .px(rem(18.))
+                .gap(rem(6.))
                 .child(
                     svg()
                         .data(ICON_BOOKMARKS_EMPTY)
-                        .w(px(34.))
-                        .h(px(34.))
-                        .mb(px(4.))
+                        .w(rem(34.))
+                        .h(rem(34.))
+                        .mb(rem(4.))
                         .text_color(rgba(t.text_faint)),
                 )
                 .child(
                     div()
-                        .text_size(px(16.))
+                        .text_size(rem(16.))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(rgba(t.text_primary))
                         .text_center()
@@ -201,8 +201,8 @@ impl DockView {
                 )
                 .child(
                     div()
-                        .text_size(px(14.))
-                        .line_height(px(18.))
+                        .text_size(rem(14.))
+                        .line_height(rem(18.))
                         .text_color(rgba(t.text_muted))
                         .text_center()
                         .child("Your bookmarked tabs will appear here once you bookmark your first tab."),
@@ -217,8 +217,8 @@ impl DockView {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .px(px(6.))
+            .gap(rem(4.))
+            .px(rem(6.))
             .on_hover(move |hovered, _, cx| {
                 if !*hovered {
                     let _ = root_list_leave.update(cx, |root, cx| {
@@ -232,14 +232,14 @@ impl DockView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(5.))
-                    .px(px(4.))
-                    .pb(px(3.))
+                    .gap(rem(5.))
+                    .px(rem(4.))
+                    .pb(rem(3.))
                     .child(
                         svg()
                             .data(ICON_BOOKMARKS)
-                            .w(px(12.))
-                            .h(px(12.))
+                            .w(rem(12.))
+                            .h(rem(12.))
                             .flex_shrink_0()
                             .text_color(rgba(t.text_faint)),
                     )
@@ -290,14 +290,14 @@ impl DockView {
                 div()
                     .id(format!("bookmark-tab-{i}"))
                     .w_full()
-                    .h(px(30.))
-                    .pl(px(10.))
-                    .pr(px(6.))
-                    .rounded(px(8.))
+                    .h(rem(30.))
+                    .pl(rem(10.))
+                    .pr(rem(6.))
+                    .rounded(rem(8.))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(rem(6.))
                     .cursor_pointer()
                     .border_1()
                     .border_color(rgba(row_border))
@@ -339,14 +339,14 @@ impl DockView {
                         let is_btn_hovered = hovered_btn == Some(i);
                         let btn = div()
                             .id(format!("bookmark-remove-{i}"))
-                            .w(px(16.))
-                            .min_w(px(16.))
-                            .h(px(16.))
+                            .w(rem(16.))
+                            .min_w(rem(16.))
+                            .h(rem(16.))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(4.))
+                            .rounded(rem(4.))
                             .cursor_pointer()
                             .opacity(if is_row_hovered { 1.0 } else { 0.0 })
                             .bg(rgba(with_alpha(btn_hover_bg, btn_fade)))
@@ -384,8 +384,8 @@ impl DockView {
                             .child(
                                 svg()
                                     .data(ICON_UNBOOKMARK)
-                                    .w(px(13.))
-                                    .h(px(13.))
+                                    .w(rem(13.))
+                                    .h(rem(13.))
                                     .text_color(rgba(lerp_rgb(
                                         t.text_faint,
                                         t.text_secondary,
@@ -473,10 +473,10 @@ impl DockView {
                     div()
                         .id(format!("pdf-page-thumb-{src_page}"))
                         .flex_shrink_0()
-                        .px(px(6.))
-                        .pt(px(6.))
-                        .pb(px(4.))
-                        .rounded(px(8.))
+                        .px(rem(6.))
+                        .pt(rem(6.))
+                        .pb(rem(4.))
+                        .rounded(rem(8.))
                         .cursor_pointer()
                         .when(is_active || is_pressed, |d| d.bg(rgba(t.bg_active)))
                         .when(!is_active && !is_pressed && !any_dragging, |d| {
@@ -486,7 +486,7 @@ impl DockView {
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(px(2.))
+                        .gap(rem(2.))
                         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
                             let _ = root_down.update(cx, |root, cx| {
                                 root.begin_pdf_page_reorder(
@@ -501,7 +501,7 @@ impl DockView {
                             div()
                                 .w(px(item.thumb_w))
                                 .h(px(item.thumb_h))
-                                .rounded(px(6.))
+                                .rounded(rem(6.))
                                 .overflow_hidden()
                                 .border_1()
                                 .border_color(rgba(t.border_color))
@@ -510,7 +510,7 @@ impl DockView {
                                     d.child(
                                         img(ImageSource::Render(img_handle))
                                             .size_full()
-                                            .rounded(px(5.))
+                                            .rounded(rem(5.))
                                             .object_fit(ObjectFit::Fill),
                                     )
                                 }),
@@ -579,8 +579,8 @@ impl DockView {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .px(px(10.))
+            .gap(rem(8.))
+            .px(rem(10.))
             .overflow_hidden()
             .children(rows)
             .into_any_element()
@@ -611,14 +611,14 @@ impl DockView {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(5.))
-                        .px(px(10.))
-                        .pb(px(6.))
+                        .gap(rem(5.))
+                        .px(rem(10.))
+                        .pb(rem(6.))
                         .child(
                             svg()
                                 .data(ICON_FILES)
-                                .w(px(13.))
-                                .h(px(13.))
+                                .w(rem(13.))
+                                .h(rem(13.))
                                 .flex_shrink_0()
                                 .text_color(rgba(t.text_faint)),
                         )
@@ -640,10 +640,10 @@ impl DockView {
                 panel.child(
                     div()
                         .id("project-open-folder")
-                        .mx(px(8.))
-                        .px(px(8.))
-                        .py(px(5.))
-                        .rounded(px(6.))
+                        .mx(rem(8.))
+                        .px(rem(8.))
+                        .py(rem(5.))
+                        .rounded(rem(6.))
                         .cursor_pointer()
                         .text_sm()
                         .font_weight(WEIGHT_MEDIUM)
@@ -675,7 +675,7 @@ fn info_row(label: &'static str, value: String, t: crate::theme::Theme) -> AnyEl
         .flex()
         .flex_col()
         .min_w(px(0.))
-        .gap(px(3.))
+        .gap(rem(3.))
         .whitespace_nowrap()
         .child(
             div()
@@ -832,13 +832,13 @@ fn project_row(
         .id(format!("project-entry-{}", entry.path.display()))
         .relative()
         .w_full()
-        .h(px(TREE_ROW_H))
-        .pl(px(indent))
-        .pr(px(8.))
+        .h(rem(TREE_ROW_H))
+        .pl(rem(indent))
+        .pr(rem(8.))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(5.))
+        .gap(rem(5.))
         .cursor_pointer()
         .text_sm()
         .font_weight(WEIGHT_MEDIUM)
@@ -861,8 +861,8 @@ fn project_row(
         .when(is_dir, |row| {
             row.child(
                 div()
-                    .w(px(12.))
-                    .h(px(12.))
+                    .w(rem(12.))
+                    .h(rem(12.))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -874,18 +874,18 @@ fn project_row(
                             } else {
                                 ICON_CHEVRON_RIGHT
                             })
-                            .w(px(11.))
-                            .h(px(11.))
+                            .w(rem(11.))
+                            .h(rem(11.))
                             .text_color(rgba(t.text_muted)),
                     ),
             )
         })
-        .when(!is_dir, |row| row.child(div().w(px(7.)).flex_shrink_0()))
+        .when(!is_dir, |row| row.child(div().w(rem(7.)).flex_shrink_0()))
         .child(
             svg()
                 .data(icon_data)
-                .w(px(15.))
-                .h(px(15.))
+                .w(rem(15.))
+                .h(rem(15.))
                 .flex_shrink_0()
                 .text_color(rgba(icon_color)),
         )
@@ -919,7 +919,7 @@ impl gpui::RenderOnce for DockView {
             .absolute()
             .top(px(0.))
             .h_full()
-            .w(px(DOCK_HANDLE_WIDTH))
+            .w(rem(DOCK_HANDLE_WIDTH))
             .occlude()
             .cursor(CursorStyle::ResizeLeftRight)
             .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
@@ -940,7 +940,7 @@ impl gpui::RenderOnce for DockView {
                 });
             });
         let handle = match side {
-            DockSide::Left => handle.right(px(-4.)),
+            DockSide::Left => handle.right(rem(-4.)),
             // Keep the right-dock resize hitbox inside the dock. The
             // manuscript scrollbar owns the opposite edge of the seam.
             DockSide::Right => handle.left(px(0.)),
@@ -970,8 +970,8 @@ impl gpui::RenderOnce for DockView {
                     .min_h(px(0.))
                     .flex()
                     .flex_col()
-                    .pt(px(8.))
-                    .pb(px(8.))
+                    .pt(rem(8.))
+                    .pb(rem(8.))
                     .when(!is_pdf_pages, |d| d.overflow_y_scroll())
                     .when(is_pdf_pages, |d| d.overflow_hidden())
                     .child(body),

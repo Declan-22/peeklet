@@ -1,8 +1,8 @@
 //! Shared UI widgets for Settings and confirmation modals.
 
-use gpui::{AnyElement, App, FontWeight, MouseButton, WeakEntity, div, prelude::*, px, rgba};
+use gpui::{AnyElement, App, FontWeight, MouseButton, WeakEntity, div, prelude::*, rgba};
 
-use crate::theme::{Theme, WEIGHT_MEDIUM};
+use crate::theme::{Theme, WEIGHT_MEDIUM, rem};
 
 use super::root::RootView;
 
@@ -16,9 +16,9 @@ pub(super) fn settings_tab_button(
     div()
         .id(format!("settings-tab-{}", index))
         .w_full()
-        .px(px(10.))
-        .py(px(6.))
-        .rounded(px(7.))
+        .px(rem(10.))
+        .py(rem(6.))
+        .rounded(rem(7.))
         .cursor_pointer()
         .text_sm()
         .font_weight(if active {
@@ -57,12 +57,12 @@ pub(super) fn settings_toggle(
     let shell2 = shell.clone();
     let mut row = div()
         .w_full()
-        .py(px(12.))
+        .py(rem(12.))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(16.));
+        .gap(rem(16.));
     if divider {
         row = row.border_b_1().border_color(rgba(t.border_color));
     }
@@ -70,7 +70,7 @@ pub(super) fn settings_toggle(
         div()
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .gap(rem(2.))
             .child(
                 div()
                     .text_sm()
@@ -90,9 +90,9 @@ pub(super) fn settings_toggle(
             .id(format!("settings-toggle-{}", label))
             .relative()
             .flex_shrink_0()
-            .w(px(36.))
-            .h(px(20.))
-            .rounded(px(10.))
+            .w(rem(36.))
+            .h(rem(20.))
+            .rounded(rem(10.))
             .cursor_pointer()
             .border_1()
             .border_color(rgba(if value {
@@ -114,11 +114,11 @@ pub(super) fn settings_toggle(
             .child(
                 div()
                     .absolute()
-                    .top(px(2.))
-                    .left(px(if value { 18.0 } else { 2.0 }))
-                    .w(px(14.))
-                    .h(px(14.))
-                    .rounded(px(7.))
+                    .top(rem(2.))
+                    .left(rem(if value { 18.0 } else { 2.0 }))
+                    .w(rem(14.))
+                    .h(rem(14.))
+                    .rounded(rem(7.))
                     .bg(rgba(if value { 0xffffffff } else { t.text_secondary })),
             ),
     )
@@ -138,9 +138,9 @@ pub(super) fn modal_button(
         .flex()
         .items_center()
         .justify_center()
-        .px(px(12.))
-        .py(px(4.))
-        .rounded(px(10.))
+        .px(rem(12.))
+        .py(rem(4.))
+        .rounded(rem(10.))
         .cursor_pointer()
         .border_1()
         .border_color(rgba(t.border_subtle))

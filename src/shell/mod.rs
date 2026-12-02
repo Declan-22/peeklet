@@ -5,6 +5,7 @@ pub mod dock;
 pub mod dropdown;
 pub mod ink;
 pub mod markdown;
+pub mod math;
 mod md_actions;
 mod media_io;
 mod media_view;
@@ -16,6 +17,7 @@ pub mod search;
 pub mod svg_view;
 pub mod syntax;
 pub mod tooltip;
+pub mod typst_view;
 pub mod welcome;
 
 pub use root::RootView;

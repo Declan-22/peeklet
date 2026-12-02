@@ -33,6 +33,7 @@ pub fn is_code_path(path: &str) -> bool {
             | "json"
             | "yaml"
             | "yml"
+            | "typ"
             | "css"
             | "scss"
             | "html"
@@ -284,6 +285,16 @@ pub fn highlight_line_spans(
             return cached.clone();
         }
     }
+    if effective_ext.eq_ignore_ascii_case("typ") {
+        let out = highlight_typst_line(text, is_dark, default_color);
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= MAX_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(key, out.clone());
+        }
+        return out;
+    }
     let ss = SYNTAX_SET.get_or_init(syntect::parsing::SyntaxSet::load_defaults_newlines);
     let theme = if is_dark {
         PAPER_DARK_THEME.get_or_init(|| build_paper_syntax_theme(true))
@@ -321,6 +332,190 @@ pub fn highlight_line_spans(
         }
         guard.insert(key, out.clone());
     }
+    out
+}
+
+/// Lightweight Paper-themed syntax highlighter for Typst (`.typ`) lines.
+fn highlight_typst_line(
+    text: &str,
+    is_dark: bool,
+    default_color: u32,
+) -> Vec<(u32, usize, usize)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let (c_comment, c_keyword, c_func, c_string, c_math, c_number, c_label, c_title) = if is_dark {
+        (
+            0x777772ff, // comment (Paper Dark)
+            0x7897caff, // keyword
+            0xa487bdff, // function / #ident
+            0xc5a35aff, // string
+            0x819b76ff, // math $...$ (text.literal)
+            0xc09a52ff, // numbers & units
+            0x89a7d8ff, // <label> / @ref (type)
+            0xa08da9ff, // = Heading (title)
+        )
+    } else {
+        (
+            0xa1a19eff, // comment (Paper Light)
+            0x5477b8ff, // keyword
+            0x845cadff, // function / #ident
+            0xb98922ff, // string
+            0x718d67ff, // math $...$ (text.literal)
+            0xa77b2cff, // numbers & units
+            0x5f83bdff, // <label> / @ref (type)
+            0x7d6b89ff, // = Heading (title)
+        )
+    };
+
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut out: Vec<(u32, usize, usize)> = Vec::new();
+    let push = |out: &mut Vec<(u32, usize, usize)>, color: u32, s: usize, e: usize| {
+        if s >= e {
+            return;
+        }
+        if let Some(last) = out.last_mut() {
+            if last.0 == color && last.2 == s {
+                last.2 = e;
+                return;
+            }
+        }
+        out.push((color, s, e));
+    };
+
+    // Heading line (`= Title`, `== Subtitle`, etc.)
+    let trimmed = text.trim_start();
+    let ws = n - trimmed.len();
+    if trimmed.starts_with('=') {
+        let eqs = trimmed.bytes().take_while(|&b| b == b'=').count();
+        if eqs < trimmed.len() && trimmed.as_bytes()[eqs] == b' ' {
+            push(&mut out, default_color, 0, ws);
+            push(&mut out, c_title, ws, n);
+            return out;
+        }
+    }
+
+    let mut i = 0usize;
+    while i < n {
+        // Line comment `// ...`
+        if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            push(&mut out, c_comment, i, n);
+            break;
+        }
+        // Block comment `/* ... */`
+        if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let end = text[i + 2..]
+                .find("*/")
+                .map(|rel| i + 2 + rel + 2)
+                .unwrap_or(n);
+            push(&mut out, c_comment, i, end);
+            i = end;
+            continue;
+        }
+        // String literal `"..."`
+        if bytes[i] == b'"' {
+            let mut j = i + 1;
+            while j < n {
+                if bytes[j] == b'\\' && j + 1 < n {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'"' {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            push(&mut out, c_string, i, j);
+            i = j;
+            continue;
+        }
+        // Math `$...$`
+        if bytes[i] == b'$' {
+            let mut j = i + 1;
+            while j < n {
+                if bytes[j] == b'\\' && j + 1 < n {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'$' {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            push(&mut out, c_math, i, j);
+            i = j;
+            continue;
+        }
+        // `#keyword` or `#function`
+        if bytes[i] == b'#' && i + 1 < n && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+            let mut j = i + 1;
+            while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-') {
+                j += 1;
+            }
+            let word = &text[i + 1..j];
+            let color = if matches!(
+                word,
+                "let" | "set" | "show" | "import" | "include" | "if" | "else" | "for" | "while"
+                    | "return" | "break" | "continue" | "in" | "not" | "and" | "or" | "none"
+                    | "auto" | "true" | "false"
+            ) {
+                c_keyword
+            } else {
+                c_func
+            };
+            push(&mut out, color, i, j);
+            i = j;
+            continue;
+        }
+        // Label `<name>` or reference `@name`
+        if bytes[i] == b'@' && i + 1 < n && bytes[i + 1].is_ascii_alphanumeric() {
+            let mut j = i + 1;
+            while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-' || bytes[j] == b':') {
+                j += 1;
+            }
+            push(&mut out, c_label, i, j);
+            i = j;
+            continue;
+        }
+        if bytes[i] == b'<' {
+            if let Some(rel) = text[i + 1..].find('>') {
+                let end = i + 1 + rel + 1;
+                if rel > 0 && !text[i + 1..end - 1].contains(char::is_whitespace) {
+                    push(&mut out, c_label, i, end);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        // Numbers & Typst units (`12pt`, `1.5em`, `50%`, `2cm`)
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let mut j = i + 1;
+            while j < n && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                j += 1;
+            }
+            let unit_start = j;
+            while j < n && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'%') {
+                j += 1;
+            }
+            let unit = &text[unit_start..j];
+            if !unit.is_empty()
+                && !matches!(unit, "pt" | "mm" | "cm" | "in" | "em" | "fr" | "deg" | "rad" | "%")
+            {
+                j = unit_start;
+            }
+            push(&mut out, c_number, i, j);
+            i = j;
+            continue;
+        }
+
+        let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        push(&mut out, default_color, i, i + ch_len);
+        i += ch_len;
+    }
+
     out
 }
 

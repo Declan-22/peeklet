@@ -10,7 +10,7 @@ use gpui::{
 use super::chrome::TOP_BAR_HEIGHT;
 use super::menu::{Menu, MenuItem, default_menus};
 use super::root::RootView;
-use crate::theme::{Theme, WEIGHT_MEDIUM, with_alpha};
+use crate::theme::{Theme, WEIGHT_MEDIUM, rem, with_alpha};
 
 pub const MENU_LEFT: f32 = 92.0;
 pub const PANEL_WIDTH: f32 = 200.0;
@@ -44,8 +44,8 @@ impl RenderOnce for AppMenu {
 
         div()
             .absolute()
-            .top(px(TOP_BAR_HEIGHT + 2.0))
-            .left(px(MENU_LEFT))
+            .top(rem(TOP_BAR_HEIGHT + 2.0))
+            .left(rem(MENU_LEFT))
             .child(self.render_panel(&menus, t, opacity, cx))
             .children(
                 self.active
@@ -59,16 +59,16 @@ impl AppMenu {
     fn render_panel(&self, menus: &[Menu], t: Theme, opacity: f32, cx: &App) -> impl IntoElement {
         div()
             .occlude()
-            .w(px(PANEL_WIDTH))
+            .w(rem(PANEL_WIDTH))
             .flex()
             .flex_col()
-            .px(px(PANEL_PADDING_X))
-            .py(px(PANEL_PADDING_Y))
-            .gap(px(ITEM_GAP))
+            .px(rem(PANEL_PADDING_X))
+            .py(rem(PANEL_PADDING_Y))
+            .gap(rem(ITEM_GAP))
             .bg(rgba(t.bg_canvas))
             .border_1()
             .border_color(rgba(t.border_subtle))
-            .rounded(px(10.))
+            .rounded(rem(10.))
             .shadow(vec![t.shadow_lg()])
             .opacity(opacity)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -104,10 +104,10 @@ impl AppMenu {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(ENTRY_HEIGHT))
-            .pl(px(ITEM_PADDING_LEFT))
-            .pr(px(4.))
-            .rounded(px(8.))
+            .h(rem(ENTRY_HEIGHT))
+            .pl(rem(ITEM_PADDING_LEFT))
+            .pr(rem(4.))
+            .rounded(rem(8.))
             .text_sm()
             .font_weight(WEIGHT_MEDIUM)
             .text_color(rgba(t.text_primary))
@@ -178,8 +178,8 @@ impl AppMenu {
             .child(
                 svg()
                     .data(ICON_CHEVRON)
-                    .w(px(12.))
-                    .h(px(12.))
+                    .w(rem(12.))
+                    .h(rem(12.))
                     .text_color(rgba(t.text_secondary)),
             )
     }
@@ -198,18 +198,18 @@ fn render_submenu(
     div()
         .occlude()
         .absolute()
-        .left(px(PANEL_WIDTH - SUBMENU_OVERLAP))
-        .top(px(placement.rel_top))
-        .w(px(SUBMENU_WIDTH))
+        .left(rem(PANEL_WIDTH - SUBMENU_OVERLAP))
+        .top(rem(placement.rel_top))
+        .w(rem(SUBMENU_WIDTH))
         .flex()
         .flex_col()
-        .px(px(PANEL_PADDING_X))
-        .py(px(PANEL_PADDING_Y))
-        .gap(px(ITEM_GAP))
+        .px(rem(PANEL_PADDING_X))
+        .py(rem(PANEL_PADDING_Y))
+        .gap(rem(ITEM_GAP))
         .bg(rgba(t.bg_canvas))
         .border_1()
         .border_color(rgba(t.border_subtle))
-        .rounded(px(10.))
+        .rounded(rem(10.))
         .shadow(vec![t.shadow_sm()])
         .opacity(opacity)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -237,8 +237,8 @@ fn render_item(
     match item {
         MenuItem::Separator => div()
             .h(px(1.))
-            .mx(px(10.))
-            .my(px(5.))
+            .mx(rem(10.))
+            .my(rem(5.))
             .bg(rgba(t.border_subtle))
             .into_any_element(),
         MenuItem::Entry(entry) => {
@@ -255,10 +255,10 @@ fn render_item(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .h(px(ENTRY_HEIGHT))
-                .pl(px(ITEM_PADDING_LEFT))
-                .pr(px(4.))
-                .rounded(px(8.))
+                .h(rem(ENTRY_HEIGHT))
+                .pl(rem(ITEM_PADDING_LEFT))
+                .pr(rem(4.))
+                .rounded(rem(8.))
                 .text_sm()
                 .font_weight(WEIGHT_MEDIUM)
                 .text_color(rgba(t.text_primary))
