@@ -1,5 +1,6 @@
 mod app;
 mod editor;
+mod history;
 mod persist;
 mod shell;
 mod theme;

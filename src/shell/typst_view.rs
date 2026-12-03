@@ -148,6 +148,46 @@ impl RootView {
             });
         }));
     }
+
+    /// Compile an explicit Typst source string (e.g. a historical version in
+    /// Version History split preview) immediately off the UI thread.
+    pub(super) fn schedule_typst_compile_source(
+        &mut self,
+        source_tag: i64,
+        source: String,
+        file_path: Option<String>,
+        bg: u32,
+        fg: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let mut h = DefaultHasher::new();
+        "history-preview".hash(&mut h);
+        source_tag.hash(&mut h);
+        file_path.hash(&mut h);
+        bg.hash(&mut h);
+        fg.hash(&mut h);
+        let desired_key = h.finish();
+        if self.typst_pending_key == desired_key {
+            return;
+        }
+        self.typst_pending_key = desired_key;
+
+        self.typst_debounce_task = Some(cx.spawn(async move |this, cx| {
+            let compiled = cx
+                .background_executor()
+                .spawn(async move {
+                    compile_typst_document(&source, file_path.as_deref(), bg, fg)
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                if root.typst_pending_key == desired_key {
+                    root.typst_compiled_doc = Some(compiled);
+                    root.typst_compiled_tab = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
 }
 
 /// Whether a file path is a Typst source document (`.typ`).

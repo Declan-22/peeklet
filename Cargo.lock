@@ -4904,6 +4904,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "dirs",
+ "flate2",
  "gpui",
  "gpui_platform",
  "hayro 0.9.0",

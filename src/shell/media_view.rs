@@ -1871,7 +1871,7 @@ impl RootView {
         let max_x = (vp.width.as_f32() - MENU_W - 8.0).max(8.0);
         let max_y = (vp.height.as_f32() - MENU_H - 8.0).max(8.0);
         let x = raw_x.clamp(8.0, max_x);
-        let y = raw_y.clamp(8.0, max_y) + (1.0 - progress) * 4.0;
+        let y = raw_y.clamp(8.0, max_y);
 
         let root_bg_left = root.clone();
         let root_bg_right = root.clone();

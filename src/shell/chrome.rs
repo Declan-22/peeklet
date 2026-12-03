@@ -12,7 +12,7 @@ use gpui::{
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::ink;
 use super::media_io::PdfColorPreset;
-use super::panels::{ICON_BOOKMARKS, ICON_FILES, ICON_PDF, PanelKind};
+use super::panels::{ICON_BOOKMARKS, ICON_FILES, ICON_HISTORY, ICON_PDF, PanelKind};
 use super::root::{INK_PALETTE, INK_SIZE_MIN, MarkdownViewMode, RootView, Tab};
 use super::tooltip::render_anchored_tooltip;
 use crate::theme::{WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
@@ -1625,6 +1625,16 @@ const TOOLBAR_ICON_CHEVRON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" 
 	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="m6 9l6 6l6-6" />
 </svg>"#;
 
+const TOOLBAR_ICON_DIFF_UP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M18 15s-4.419-6-6-6s-6 6-6 6" />
+</svg>"#;
+
+const TOOLBAR_ICON_DIFF_DOWN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M18 9s-4.419 6-6 6s-6-6-6-6" />
+</svg>"#;
+
 const TOOLBAR_ICON_MD_PARAGRAPH: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
 	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M15 3v18m0-18h-5m5 0h6m-11 9H7.5a4.5 4.5 0 0 1 0-9H10m0 9V3m0 9v9" />
@@ -2261,6 +2271,16 @@ impl gpui::RenderOnce for Toolbar {
             .as_ref()
             .map(|r| r.read(cx).active_is_global_search())
             .unwrap_or(false);
+        let history_diff_info = root_upgrade.as_ref().and_then(|r| {
+            let s = r.read(cx);
+            s.history_preview.as_ref().map(|p| {
+                (
+                    p.diff.lines_added,
+                    p.diff.lines_removed,
+                    p.changed_line_indices.len(),
+                )
+            })
+        });
         let (pdf_color_preset, pdf_color_open, pdf_color_progress) = root_upgrade
             .as_ref()
             .map(|r| {
@@ -2448,7 +2468,293 @@ impl gpui::RenderOnce for Toolbar {
             .gap(rem(4.))
             .px(rem(8.));
 
-        if is_image {
+        if let Some((added, removed, change_count)) = history_diff_info {
+            let is_dark = crate::theme::mode(cx) == crate::theme::ThemeMode::Dark;
+            let green_fg = if is_dark { 0x86efacff_u32 } else { 0x15803dff_u32 };
+            let red_fg = if is_dark { 0xfca5a5ff_u32 } else { 0xb91c1cff_u32 };
+            let view_h = (window.viewport_size().height.as_f32() - TOP_BAR_HEIGHT - TOOLBAR_HEIGHT - BOTTOM_BAR_HEIGHT).max(80.0);
+            let root_restore = root.clone();
+            let root_prev = root.clone();
+            let root_next = root.clone();
+
+            let nav_btn = |id: &'static str,
+                           icon: &'static [u8],
+                           label: &'static str,
+                           delta: isize,
+                           root_nav: WeakEntity<RootView>| {
+                let root_hover = root.clone();
+                let enabled = change_count > 0;
+                let btn = div()
+                    .id(id)
+                    .w(rem(26.))
+                    .h(rem(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(rem(7.))
+                    .when(enabled, |d| {
+                        d.cursor_pointer().hover(|s| s.bg(rgba(t.bg_hover)))
+                    })
+                    .on_hover(move |hovered, _, cx| {
+                        let _ = root_hover.update(cx, |root, cx| {
+                            if *hovered {
+                                root.set_toolbar_tooltip_hover(Some(id), cx);
+                            } else {
+                                root.clear_toolbar_tooltip_hover(id, cx);
+                            }
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        if enabled {
+                            let _ = root_nav.update(cx, |root, cx| {
+                                root.dismiss_toolbar_tooltip(id, cx);
+                                root.jump_history_change(delta, view_h, cx);
+                            });
+                        }
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        svg()
+                            .data(icon)
+                            .w(rem(16.))
+                            .h(rem(16.))
+                            .text_color(rgba(if enabled {
+                                t.text_secondary
+                            } else {
+                                t.text_faint
+                            })),
+                    );
+                let mut wrap = div().relative().child(btn);
+                if let Some(tip) = show_tooltip(id, label, None) {
+                    wrap = wrap.child(tip);
+                }
+                wrap
+            };
+
+            bar = bar.child(
+                div()
+                    .absolute()
+                    .left(rem(8.))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(rem(6.))
+                    .child(
+                        div()
+                            .id("toolbar-history-restore")
+                            .h(rem(24.))
+                            .px(rem(10.))
+                            .rounded(rem(7.))
+                            .bg(rgba(t.accent))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(WEIGHT_MEDIUM)
+                            .text_color(rgba(0xffffffff))
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = root_restore.update(cx, |root, cx| {
+                                    root.restore_history_preview(cx);
+                                });
+                                cx.stop_propagation();
+                            })
+                            .child("Restore version"),
+                    )
+                    .child(nav_btn(
+                        "toolbar-history-prev",
+                        TOOLBAR_ICON_DIFF_UP,
+                        "Previous Change",
+                        -1,
+                        root_prev,
+                    ))
+                    .child(nav_btn(
+                        "toolbar-history-next",
+                        TOOLBAR_ICON_DIFF_DOWN,
+                        "Next Change",
+                        1,
+                        root_next,
+                    ))
+                    .when(added > 0 || removed > 0, |row| {
+                        row.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(rem(5.))
+                                .pl(rem(4.))
+                                .font_family(crate::theme::FONT_MONO)
+                                .text_xs()
+                                .font_weight(WEIGHT_MEDIUM)
+                                .when(added > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .text_color(rgba(green_fg))
+                                            .child(format!("+{added}")),
+                                    )
+                                })
+                                .when(removed > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .text_color(rgba(red_fg))
+                                            .child(format!("-{removed}")),
+                                    )
+                                }),
+                        )
+                    }),
+            );
+
+            if is_markdown {
+                let md_toggle = |id: &'static str,
+                                 icon: &'static [u8],
+                                 label: &'static str,
+                                 mode: MarkdownViewMode| {
+                    let is_active = md_mode == mode;
+                    let root_click = root.clone();
+                    let root_hover = root.clone();
+                    let btn = div()
+                        .id(id)
+                        .w(rem(28.))
+                        .h(rem(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(rem(8.))
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(rgba(if is_active { t.border_color } else { 0x00000000 }))
+                        .bg(rgba(if is_active { t.bg_hover } else { t.bg_canvas }))
+                        .hover(|s| s.bg(rgba(t.bg_hover)))
+                        .on_hover(move |hovered, _, cx| {
+                            let _ = root_hover.update(cx, |root, cx| {
+                                if *hovered {
+                                    root.set_toolbar_tooltip_hover(Some(id), cx);
+                                } else {
+                                    root.clear_toolbar_tooltip_hover(id, cx);
+                                }
+                            });
+                        })
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = root_click.update(cx, |root, cx| {
+                                root.dismiss_toolbar_tooltip(id, cx);
+                                root.toggle_markdown_mode(mode, cx);
+                            });
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            svg()
+                                .data(icon)
+                                .w(rem(17.))
+                                .h(rem(17.))
+                                .text_color(rgba(if is_active {
+                                    t.text_primary
+                                } else {
+                                    t.text_secondary
+                                })),
+                        );
+                    let mut wrap = div().relative().child(btn);
+                    if let Some(tip) = show_tooltip(id, label, None) {
+                        wrap = wrap.child(tip);
+                    }
+                    wrap
+                };
+                bar = bar.child(
+                    div()
+                        .absolute()
+                        .right(rem((TOOLBAR_HEIGHT - 28.0) / 2.0))
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(rem(4.))
+                        .child(md_toggle(
+                            "toolbar-md-split",
+                            TOOLBAR_ICON_MD_SPLIT,
+                            "Split View",
+                            MarkdownViewMode::Split,
+                        ))
+                        .child(md_toggle(
+                            "toolbar-md-stacked",
+                            TOOLBAR_ICON_MD_STACKED,
+                            "Live Preview",
+                            MarkdownViewMode::Stacked,
+                        )),
+                );
+            } else if is_typst || is_svg {
+                let split_active = if is_typst { typst_split } else { svg_split };
+                let tip_id = if is_typst {
+                    "toolbar-typst-split"
+                } else {
+                    "toolbar-svg-split"
+                };
+                let root_click = root.clone();
+                let root_hover = root.clone();
+                let split_btn = div()
+                    .id(tip_id)
+                    .w(rem(28.))
+                    .h(rem(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(rem(8.))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(rgba(if split_active { t.border_color } else { 0x00000000 }))
+                    .bg(rgba(if split_active { t.bg_hover } else { t.bg_canvas }))
+                    .hover(|s| s.bg(rgba(t.bg_hover)))
+                    .on_hover(move |hovered, _, cx| {
+                        let _ = root_hover.update(cx, |root, cx| {
+                            if *hovered {
+                                root.set_toolbar_tooltip_hover(Some(tip_id), cx);
+                            } else {
+                                root.clear_toolbar_tooltip_hover(tip_id, cx);
+                            }
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = root_click.update(cx, |root, cx| {
+                            root.dismiss_toolbar_tooltip(tip_id, cx);
+                            if is_typst {
+                                root.toggle_typst_split_view(cx);
+                            } else {
+                                root.toggle_svg_split_view(cx);
+                            }
+                        });
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        svg()
+                            .data(TOOLBAR_ICON_MD_SPLIT)
+                            .w(rem(17.))
+                            .h(rem(17.))
+                            .text_color(rgba(if split_active {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            })),
+                    );
+                let mut split_wrap = div().relative().child(split_btn);
+                if let Some(tip) = show_tooltip(tip_id, "Split View", None) {
+                    split_wrap = split_wrap.child(tip);
+                }
+                bar = bar.child(
+                    div()
+                        .absolute()
+                        .right(rem((TOOLBAR_HEIGHT - 28.0) / 2.0))
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(rem(4.))
+                        .child(split_wrap),
+                );
+            }
+        } else if is_image {
             // Cursor (0)
             bar = bar.child(tool_button(
                 root.clone(),
@@ -2705,9 +3011,7 @@ impl gpui::RenderOnce for Toolbar {
                         ),
                 );
             }
-        }
-
-        if is_markdown {
+        } else if is_markdown {
             let (md_dropdown, md_dropdown_display, md_dropdown_progress, active_md_font) =
                 root_upgrade
                     .as_ref()
@@ -4416,6 +4720,7 @@ impl gpui::RenderOnce for SidebarBottomBar {
         let (
             files_active,
             bookmarks_active,
+            history_active,
             pdf_active,
             is_pdf,
             toggle_pos,
@@ -4429,6 +4734,7 @@ impl gpui::RenderOnce for SidebarBottomBar {
                 (
                     s.panel_visible(PanelKind::Files),
                     s.panel_visible(PanelKind::Bookmarks),
+                    s.panel_visible(PanelKind::History),
                     s.panel_visible(PanelKind::PdfPages),
                     s.active_is_pdf(),
                     s.sidebar_toggle_pos,
@@ -4436,15 +4742,16 @@ impl gpui::RenderOnce for SidebarBottomBar {
                     s.toolbar_tooltip_progress,
                 )
             })
-            .unwrap_or((false, false, false, false, 0.0, None, 0.0));
+            .unwrap_or((false, false, false, false, false, 0.0, None, 0.0));
 
         const TRACK_PAD: f32 = 1.0;
         const BTN_SIZE: f32 = 21.0;
         const BTN_GAP: f32 = 2.0;
         const STEP: f32 = BTN_SIZE + BTN_GAP;
-        let max_idx = if is_pdf { 2.0 } else { 1.0 };
+        let max_idx = if is_pdf { 3.0 } else { 2.0 };
         let slide_pos = toggle_pos.clamp(0.0, max_idx);
-        let has_active = files_active || bookmarks_active || (is_pdf && pdf_active);
+        let has_active =
+            files_active || bookmarks_active || history_active || (is_pdf && pdf_active);
 
         let panel_btn = |id: &'static str,
                          label: &'static str,
@@ -4543,6 +4850,14 @@ impl gpui::RenderOnce for SidebarBottomBar {
                 15.0,
                 bookmarks_active,
                 PanelKind::Bookmarks,
+            ))
+            .child(panel_btn(
+                "sidebar-history-toggle",
+                "Version History",
+                ICON_HISTORY,
+                15.0,
+                history_active,
+                PanelKind::History,
             ))
             .when(is_pdf, |track| {
                 track.child(panel_btn(

@@ -348,6 +348,19 @@ pub(super) struct EditorWrapCache {
 }
 
 /// Render-ready visible row computed only for rows currently on screen.
+/// Active inline-diff preview when the user selects a saved version in the
+/// Version History sidebar.
+pub(super) struct HistoryPreview {
+    pub version_id: i64,
+    pub file_path: String,
+    pub title: String,
+    pub target_text: String,
+    pub diff: crate::history::InlineDiff,
+    pub scroll_offset: f32,
+    pub changed_line_indices: Vec<usize>,
+    pub current_change_idx: usize,
+}
+
 /// Rendered as a single `StyledText` run so glyph positions match `shape_row`
 /// to the exact subpixel with zero flexbox rounding drift.
 struct VisibleRow {
@@ -359,10 +372,10 @@ struct VisibleRow {
     is_last_wrap_row: bool,
     in_code_block: bool,
     code_lang: Option<String>,
-    /// Caret (x, height) within the row, if the cursor is here.
-    caret: Option<(f32, f32)>,
-    /// Selection x-range (px) within the row, if any overlaps it.
-    sel_px: Option<(f32, f32)>,
+    /// Carets `(x, height)` within the row (1 normally, multiple for multi-cursor).
+    carets: Vec<(f32, f32)>,
+    /// Selection x-ranges (px) within the row, if any overlap it.
+    sels_px: Vec<(f32, f32)>,
     /// Number of vertical indent guide levels to render on this row (code files).
     indent_guides: usize,
 }
@@ -507,6 +520,9 @@ pub struct RootView {
     pub(super) typst_debounce_task: Option<gpui::Task<()>>,
     pub(super) typst_error_copied: bool,
     pub(super) typst_error_copy_gen: u64,
+    pub(super) history: crate::history::HistoryStore,
+    pub(super) history_preview: Option<HistoryPreview>,
+    pub(super) history_renaming: Option<(i64, String)>,
     /// Read-only selection in the Markdown Split rendered preview pane: `(anchor_line, current_line, dragging)`.
     pub(crate) md_preview_sel: Option<(usize, usize, bool)>,
     pub(crate) pdf_page_reorder: Option<PdfPageReorderDrag>,
@@ -660,6 +676,8 @@ pub struct RootView {
     cached_max_line_key: (usize, u64),
     /// True while the left button is held for mouse selection.
     mouse_select: bool,
+    /// True when the active mouse drag is adding/extending a secondary multi-selection.
+    mouse_multi_select: bool,
     // -- hamburger menu state (Parametric behavior) --
     pub menu_open: bool,
     pub settings_open: bool,
@@ -891,6 +909,9 @@ impl RootView {
             typst_debounce_task: None,
             typst_error_copied: false,
             typst_error_copy_gen: 0,
+            history: crate::history::HistoryStore::open_default(),
+            history_preview: None,
+            history_renaming: None,
             md_preview_sel: None,
             pdf_page_reorder: None,
             pdf_thumb_slide_offsets: HashMap::new(),
@@ -980,6 +1001,7 @@ impl RootView {
             cached_max_line_w: 0.0,
             cached_max_line_key: (usize::MAX, 0),
             mouse_select: false,
+            mouse_multi_select: false,
             menu_open: false,
             settings_open: false,
             close_confirm: None,
@@ -1042,8 +1064,19 @@ impl RootView {
         {
             view.ink_highlighter_size = v;
         }
-        // Preload reopened files into their buffers.
+        // Preload reopened files into their buffers and auto-record any
+        // external edits made while Peeklet was closed.
         for (id, content) in preloaded {
+            if let Some(path) = view
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.path.as_deref())
+            {
+                if viewer_kind(Some(path)) == ViewerKind::Text {
+                    view.history.record_external_if_changed(path, &content);
+                }
+            }
             view.editors
                 .entry(id)
                 .or_insert_with(EditorState::new)
@@ -1055,9 +1088,11 @@ impl RootView {
     /// Which dock a panel opens in.
     fn dock_of(kind: PanelKind) -> DockSide {
         match kind {
-            PanelKind::Files | PanelKind::Bookmarks | PanelKind::Info | PanelKind::PdfPages => {
-                DockSide::Left
-            }
+            PanelKind::Files
+            | PanelKind::Bookmarks
+            | PanelKind::History
+            | PanelKind::Info
+            | PanelKind::PdfPages => DockSide::Left,
         }
     }
 
@@ -1146,6 +1181,8 @@ impl RootView {
     // ----- tabs -----
 
     fn sync_sidebar_for_active_tab(&mut self) {
+        self.history_preview = None;
+        self.history_renaming = None;
         if self.visible_left.is_none() {
             return;
         }
@@ -1853,6 +1890,44 @@ impl RootView {
             }
             return;
         }
+        // When renaming a version in the Version History sidebar, capture typing/Enter/Escape.
+        if self.history_renaming.is_some() {
+            let clean = !mods.control && !mods.platform && !mods.alt;
+            match ev.keystroke.key.as_str() {
+                "escape" => {
+                    self.cancel_history_rename(cx);
+                }
+                "enter" => {
+                    self.commit_history_rename(cx);
+                }
+                "backspace" if clean => {
+                    if let Some((_, ref mut draft)) = self.history_renaming {
+                        draft.pop();
+                        cx.notify();
+                    }
+                }
+                _ if clean => {
+                    if let Some(s) = &ev.keystroke.key_char {
+                        let filtered: String = s
+                            .chars()
+                            .filter(|c| !c.is_control() && *c != '\r' && *c != '\n')
+                            .collect();
+                        if !filtered.is_empty() {
+                            if let Some((_, ref mut draft)) = self.history_renaming {
+                                draft.push_str(&filtered);
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.history_preview.is_some() && ev.keystroke.key.as_str() == "escape" {
+            self.close_history_preview(cx);
+            return;
+        }
         // When the toolbar search/replace input has focus, route typing, Enter,
         // Escape, Backspace, and clipboard shortcuts to it instead of the document.
         if self.search_open && self.search_focused.is_some() {
@@ -2211,6 +2286,49 @@ impl RootView {
                     }
                     return;
                 }
+                "d" if !mods.shift => {
+                    if let Some(ed) = self.active_editor_mut() {
+                        if ed.select_next_occurrence() {
+                            self.reset_caret_blink();
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+                "left" => {
+                    if let Some(ed) = self.active_editor_mut() {
+                        ed.move_word_left(mods.shift);
+                        self.reset_caret_blink();
+                        cx.notify();
+                    }
+                    return;
+                }
+                "right" => {
+                    if let Some(ed) = self.active_editor_mut() {
+                        ed.move_word_right(mods.shift);
+                        self.reset_caret_blink();
+                        cx.notify();
+                    }
+                    return;
+                }
+                "up" if mods.shift => {
+                    if let Some(ed) = self.active_editor_mut() {
+                        if ed.add_cursor_vertical(-1) {
+                            self.reset_caret_blink();
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+                "down" if mods.shift => {
+                    if let Some(ed) = self.active_editor_mut() {
+                        if ed.add_cursor_vertical(1) {
+                            self.reset_caret_blink();
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
                 "d" if mods.shift => {
                     if let Some(ed) = self.active_editor_mut() {
                         if duplicate_lines(ed) {
@@ -2277,16 +2395,26 @@ impl RootView {
         let key = ev.keystroke.key.as_str();
         let clean = !mods.control && !mods.platform && !mods.alt;
         let extend = mods.shift;
+        let multi = ed.has_multi_cursors();
         let mut mutated_text = false;
         match key {
+            "escape" if clean && multi => {
+                ed.clear_extra_cursors();
+            }
             "left" if clean => ed.move_left(extend),
             "right" if clean => ed.move_right(extend),
             "home" if clean => ed.line_home(extend),
             "end" if clean => ed.line_end(extend),
-            "up" if clean => self.move_visual(-1, extend, window, cx),
-            "down" if clean => self.move_visual(1, extend, window, cx),
+            "up" if clean => {
+                ed.clear_extra_cursors();
+                self.move_visual(-1, extend, window, cx);
+            }
+            "down" if clean => {
+                ed.clear_extra_cursors();
+                self.move_visual(1, extend, window, cx);
+            }
             "backspace" if clean => {
-                if !smart_backspace_pair(ed) {
+                if multi || !smart_backspace_pair(ed) {
                     ed.backspace();
                 }
                 mutated_text = true;
@@ -2296,13 +2424,22 @@ impl RootView {
                 mutated_text = true;
             }
             "enter" if clean => {
-                let indent_w = detect_indent_width(ed, &active_ext);
-                smart_enter(ed, is_markdown, is_typst, &active_ext, indent_w);
+                if multi {
+                    ed.insert_str("\n");
+                } else {
+                    let indent_w = detect_indent_width(ed, &active_ext);
+                    smart_enter(ed, is_markdown, is_typst, &active_ext, indent_w);
+                }
                 mutated_text = true;
             }
             "tab" if clean => {
                 let indent_w = detect_indent_width(ed, &active_ext);
-                mutated_text = smart_tab(ed, mods.shift, indent_w);
+                if multi {
+                    ed.insert_str(&" ".repeat(indent_w));
+                    mutated_text = true;
+                } else {
+                    mutated_text = smart_tab(ed, mods.shift, indent_w);
+                }
             }
             _ => {
                 if !clean {
@@ -2315,11 +2452,16 @@ impl RootView {
                             return;
                         }
                         let mut chars = filtered.chars();
-                        if let (Some(ch), None) = (chars.next(), chars.next()) {
-                            if let Some(did_mutate) =
-                                smart_type_char(ed, ch, is_markdown, is_typst)
-                            {
-                                mutated_text = did_mutate;
+                        if !multi {
+                            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                                if let Some(did_mutate) =
+                                    smart_type_char(ed, ch, is_markdown, is_typst)
+                                {
+                                    mutated_text = did_mutate;
+                                } else {
+                                    ed.insert_str(&filtered);
+                                    mutated_text = true;
+                                }
                             } else {
                                 ed.insert_str(&filtered);
                                 mutated_text = true;
@@ -2517,6 +2659,8 @@ impl RootView {
         y_win: f32,
         window: &mut Window,
         extend: bool,
+        multi_add: bool,
+        multi_extend: bool,
         cx: &mut Context<Self>,
     ) {
         self.md_preview_sel = None;
@@ -2599,8 +2743,20 @@ impl RootView {
         };
         let old_cursor = ed.cursor();
         let old_sel = ed.selection_range();
-        ed.set_cursor_line_byte(buffer_line, start + byte, extend);
-        let changed = ed.cursor() != old_cursor || ed.selection_range() != old_sel;
+        let old_multi = ed.all_cursor_positions();
+        if multi_add {
+            ed.add_cursor_line_byte(buffer_line, start + byte);
+        } else if multi_extend {
+            ed.extend_last_cursor_line_byte(buffer_line, start + byte);
+        } else {
+            if !extend {
+                ed.clear_extra_cursors();
+            }
+            ed.set_cursor_line_byte(buffer_line, start + byte, extend);
+        }
+        let changed = ed.cursor() != old_cursor
+            || ed.selection_range() != old_sel
+            || ed.all_cursor_positions() != old_multi;
         if changed || !extend {
             self.reset_caret_blink();
             cx.notify();
@@ -2940,19 +3096,24 @@ impl RootView {
             self.pdf_select_all(cx);
             return;
         }
-        let Some(first) = self.search_text_matches.first().copied() else {
+        if self.search_text_matches.is_empty() {
             return;
-        };
-        let last = self.search_text_matches.last().copied().unwrap_or(first);
+        }
+        let matches = self.search_text_matches.clone();
         if let Some(ed) = self.active_editor_mut() {
-            let c0 = ed.byte_to_char(first.start);
-            let c1 = ed.byte_to_char(last.end);
-            ed.select_char_range(c0, c1);
-            let line = ed.char_to_line(c0);
+            let ranges: Vec<(usize, usize)> = matches
+                .iter()
+                .map(|m| (ed.byte_to_char(m.start), ed.byte_to_char(m.end)))
+                .collect();
+            let first_c0 = ranges[0].0;
+            ed.set_multi_selections(ranges);
+            let line = ed.char_to_line(first_c0);
             let view_h = Self::viewport_h(window);
             self.scroll_offset = ((line as f32 * PREVIEW_LINE_HEIGHT * self.ui_scale) - view_h * 0.35).max(0.0);
         }
         self.search_focused = None;
+        self.reset_caret_blink();
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -3037,7 +3198,21 @@ impl RootView {
         }
         if let (Some(line), Some(win)) = (target_line, window) {
             let view_h = Self::viewport_h(win);
-            self.scroll_offset = ((line as f32 * PREVIEW_LINE_HEIGHT * self.ui_scale) - view_h * 0.35).max(0.0);
+            let line_h = PREVIEW_LINE_HEIGHT * self.ui_scale;
+            self.scroll_offset = ((line as f32 * line_h) - view_h * 0.35).max(0.0);
+            if let Some(prev) = self.history_preview.as_mut() {
+                let diff_row = prev
+                    .diff
+                    .lines
+                    .iter()
+                    .position(|l| l.line_no == Some(line + 1))
+                    .unwrap_or(line.min(prev.diff.lines.len().saturating_sub(1)));
+                let total_h =
+                    prev.diff.lines.len() as f32 * line_h + PREVIEW_TOP_PAD * 2.0 * self.ui_scale;
+                let max_scroll = (total_h - view_h).max(0.0);
+                prev.scroll_offset =
+                    ((diff_row as f32 * line_h) - view_h * 0.35).clamp(0.0, max_scroll);
+            }
         }
     }
 
@@ -4287,7 +4462,8 @@ impl RootView {
     fn sidebar_panel_index(kind: Option<PanelKind>) -> f32 {
         match kind {
             Some(PanelKind::Bookmarks) => 1.0,
-            Some(PanelKind::PdfPages) => 2.0,
+            Some(PanelKind::History) => 2.0,
+            Some(PanelKind::PdfPages) => 3.0,
             _ => 0.0,
         }
     }
@@ -4730,6 +4906,9 @@ impl RootView {
         } else {
             (self.active_tab + 1).max(pinned_count).min(self.tabs.len())
         };
+        if viewer_kind(Some(&path)) == ViewerKind::Text {
+            self.history.record_external_if_changed(&path, &content);
+        }
         self.tabs.insert(insert_idx, Tab { id, title, path: Some(path), pinned: false });
         self.active_tab = insert_idx;
         self.image_zoom = 1.0;
@@ -5040,8 +5219,274 @@ impl RootView {
             return;
         }
         if let Some(ed) = self.editors.get(&tab.id) {
-            let _ = std::fs::write(&path, ed.text_string());
+            let text = ed.text_string();
+            // On the very first save of an existing file with no history yet,
+            // capture the pre-save on-disk content as the baseline version so
+            // the user can immediately diff against and revert their first edit.
+            if !self.history.has_versions(&path) {
+                if let Ok(prev_disk) = std::fs::read_to_string(&path) {
+                    if prev_disk != text {
+                        let now = chrono::Local::now().timestamp();
+                        self.history.record_text_save_at(
+                            &path,
+                            &prev_disk,
+                            Some("Original"),
+                            now - 1,
+                        );
+                    }
+                }
+            }
+            if std::fs::write(&path, &text).is_ok() {
+                self.history.record_text_save(&path, &text, None);
+            }
         }
+    }
+
+    /// Whether the active tab supports local version history (text/Markdown/Typst/code/SVG).
+    /// Binary file types (PDF, images, audio/video) are skipped for now, while the
+    /// `history.db` schema remains ready for binary payload kinds in the future.
+    pub(super) fn active_supports_history(&self) -> bool {
+        self.tabs
+            .get(self.active_tab)
+            .and_then(|t| t.path.as_deref())
+            .is_some_and(|p| viewer_kind(Some(p)) == ViewerKind::Text)
+    }
+
+    pub(super) fn active_history_versions(&self) -> Vec<crate::history::VersionSummary> {
+        let Some(path) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.path.as_deref())
+        else {
+            return Vec::new();
+        };
+        if viewer_kind(Some(path)) != ViewerKind::Text {
+            return Vec::new();
+        }
+        self.history.list_versions(path)
+    }
+
+    pub(super) fn select_history_version(&mut self, version_id: i64, cx: &mut Context<Self>) {
+        if self
+            .history_preview
+            .as_ref()
+            .is_some_and(|p| p.version_id == version_id)
+        {
+            self.history_preview = None;
+            cx.notify();
+            return;
+        }
+        let Some((tab_id, path)) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.path.clone().map(|p| (t.id, p)))
+        else {
+            return;
+        };
+        let Some(target_text) = self.history.load_text_version(version_id) else {
+            return;
+        };
+        let current_text = self
+            .editors
+            .get(&tab_id)
+            .map(|e| e.text_string())
+            .unwrap_or_default();
+        let diff = crate::history::compute_inline_diff(&current_text, &target_text);
+        let title = self
+            .history
+            .list_versions(&path)
+            .into_iter()
+            .find(|v| v.id == version_id)
+            .map(|v| {
+                v.label
+                    .clone()
+                    .unwrap_or_else(|| format!("{} · {}", v.date_group(chrono::Local::now()), v.time_label()))
+            })
+            .unwrap_or_else(|| "Saved version".to_string());
+        // Group nearby changed lines (within 3 lines of each other) into edit
+        // hunks so Up/Down jumps cleanly between clumps of edits instead of
+        // nudging 1 line at a time.
+        let mut changed_line_indices: Vec<usize> = Vec::new();
+        let mut last_changed: Option<usize> = None;
+        for (idx, line) in diff.lines.iter().enumerate() {
+            let has_diff = line.segments.iter().any(|s| {
+                matches!(
+                    s,
+                    crate::history::DiffSegment::Removed(_)
+                        | crate::history::DiffSegment::Added(_)
+                )
+            });
+            if has_diff {
+                if last_changed.is_none_or(|prev| idx > prev + 3) {
+                    changed_line_indices.push(idx);
+                }
+                last_changed = Some(idx);
+            }
+        }
+        let line_h = PREVIEW_LINE_HEIGHT * self.ui_scale;
+        let initial_scroll = changed_line_indices
+            .first()
+            .map(|&first| (first.saturating_sub(4) as f32) * line_h)
+            .unwrap_or(0.0);
+        self.history_preview = Some(HistoryPreview {
+            version_id,
+            file_path: path,
+            title,
+            target_text,
+            diff,
+            scroll_offset: initial_scroll,
+            changed_line_indices,
+            current_change_idx: 0,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn scroll_history_diff(&mut self, dy: f32, view_h: f32, cx: &mut Context<Self>) {
+        let line_h = PREVIEW_LINE_HEIGHT * self.ui_scale;
+        if let Some(prev) = self.history_preview.as_mut() {
+            let total_h = prev.diff.lines.len() as f32 * line_h + PREVIEW_TOP_PAD * 2.0 * self.ui_scale;
+            let max_scroll = (total_h - view_h).max(0.0);
+            prev.scroll_offset = (prev.scroll_offset - dy).clamp(0.0, max_scroll);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn jump_history_change(&mut self, delta: isize, view_h: f32, cx: &mut Context<Self>) {
+        let line_h = PREVIEW_LINE_HEIGHT * self.ui_scale;
+        if let Some(prev) = self.history_preview.as_mut() {
+            let count = prev.changed_line_indices.len();
+            if count == 0 {
+                return;
+            }
+            let next = ((prev.current_change_idx as isize + delta).rem_euclid(count as isize)) as usize;
+            prev.current_change_idx = next;
+            let target_row = prev.changed_line_indices[next];
+            let total_h = prev.diff.lines.len() as f32 * line_h + PREVIEW_TOP_PAD * 2.0 * self.ui_scale;
+            let max_scroll = (total_h - view_h).max(0.0);
+            prev.scroll_offset = ((target_row.saturating_sub(4) as f32) * line_h).clamp(0.0, max_scroll);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_history_preview(&mut self, cx: &mut Context<Self>) {
+        self.history_preview = None;
+        cx.notify();
+    }
+
+    /// Non-destructively restore the currently previewed version:
+    /// saves the current buffer state into `history.db` first so restoring is
+    /// always reversible, then applies and writes the restored snapshot.
+    pub(super) fn restore_history_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = self.history_preview.take() else {
+            return;
+        };
+        let Some(tab_id) = self.tabs.get(self.active_tab).map(|t| t.id) else {
+            return;
+        };
+        if let Some(ed) = self.editors.get(&tab_id) {
+            let current = ed.text_string();
+            if current != preview.target_text {
+                self.history
+                    .record_text_save(&preview.file_path, &current, None);
+            }
+        }
+        if let Some(ed) = self.editors.get_mut(&tab_id) {
+            ed.set_text(&preview.target_text);
+        }
+        if std::fs::write(&preview.file_path, &preview.target_text).is_ok() {
+            if let Some(ed) = self.editors.get(&tab_id) {
+                self.saved_text_hash
+                    .insert(tab_id, ed.content_fingerprint());
+            }
+            self.dirty_tabs.remove(&tab_id);
+            let restore_label = format!("Restored: {}", preview.title);
+            self.history.record_text_save(
+                &preview.file_path,
+                &preview.target_text,
+                Some(&restore_label),
+            );
+        }
+        self.editor_version = self.editor_version.wrapping_add(1);
+        self.cached_wrap = None;
+        self.set_status_message(format!("Restored {}", preview.title));
+        cx.notify();
+    }
+
+    pub(super) fn begin_history_rename(
+        &mut self,
+        version_id: i64,
+        current_label: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.history_renaming = Some((version_id, current_label.unwrap_or_default()));
+        cx.notify();
+    }
+
+    pub(super) fn commit_history_rename(&mut self, cx: &mut Context<Self>) {
+        let Some((id, draft)) = self.history_renaming.take() else {
+            return;
+        };
+        let trimmed = draft.trim();
+        let opt = (!trimmed.is_empty()).then_some(trimmed);
+        self.history.rename_version(id, opt);
+        if let Some(prev) = self.history_preview.as_mut() {
+            if prev.version_id == id {
+                if let Some(lbl) = opt {
+                    prev.title = lbl.to_string();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cancel_history_rename(&mut self, cx: &mut Context<Self>) {
+        self.history_renaming = None;
+        cx.notify();
+    }
+
+    /// Save the active text file as a fresh version and immediately open inline
+    /// naming on it in the Version History sidebar.
+    pub(super) fn save_named_checkpoint(&mut self, cx: &mut Context<Self>) {
+        let Some((tab_id, path)) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.path.clone().map(|p| (t.id, p)))
+        else {
+            return;
+        };
+        if viewer_kind(Some(&path)) != ViewerKind::Text {
+            return;
+        }
+        let Some(text) = self.editors.get(&tab_id).map(|e| e.text_string()) else {
+            return;
+        };
+        if !self.history.has_versions(&path) {
+            if let Ok(prev_disk) = std::fs::read_to_string(&path) {
+                if prev_disk != text {
+                    let now = chrono::Local::now().timestamp();
+                    self.history.record_text_save_at(
+                        &path,
+                        &prev_disk,
+                        Some("Original"),
+                        now - 1,
+                    );
+                }
+            }
+        }
+        let _ = std::fs::write(&path, &text);
+        if let Some(ed) = self.editors.get(&tab_id) {
+            self.saved_text_hash
+                .insert(tab_id, ed.content_fingerprint());
+        }
+        self.dirty_tabs.remove(&tab_id);
+        let summary = self
+            .history
+            .record_text_save(&path, &text, Some("Checkpoint"))
+            .or_else(|| self.history.list_versions(&path).into_iter().next());
+        if let Some(v) = summary {
+            self.history_renaming = Some((v.id, String::new()));
+        }
+        cx.notify();
     }
 
     /// Write the image back with the annotation strokes baked in.
@@ -5207,6 +5652,7 @@ impl RootView {
         let was_scroll_x = self.scroll_x_drag.take().is_some();
         let was_dragging = self.drag.take().is_some() || self.scroll_drag.take().is_some();
         self.mouse_select = false;
+        self.mouse_multi_select = false;
         if was_dragging || was_split || was_scroll_x {
             if was_dragging {
                 self.save_layout();
@@ -5878,6 +6324,449 @@ impl RootView {
             .into_any_element()
     }
 
+    /// Virtualized inline word-level diff canvas shown when a saved version is
+    /// selected in the Version History sidebar: uses the exact full-width
+    /// alignment of normal text/code files, with clean red strikethrough and
+    /// green inline word highlights (and optional Typst PDF split preview).
+    fn render_history_diff_preview(
+        &mut self,
+        root: WeakEntity<RootView>,
+        geo: &PreviewGeometry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let Some((
+            version_id,
+            file_path,
+            target_text,
+            scroll_offset,
+            total_lines,
+        )) = self.history_preview.as_ref().map(|p| {
+            (
+                p.version_id,
+                p.file_path.clone(),
+                p.target_text.clone(),
+                p.scroll_offset,
+                p.diff.lines.len(),
+            )
+        })
+        else {
+            return div().into_any_element();
+        };
+        let t = *crate::theme::active(cx);
+        let is_dark = crate::theme::mode(cx) == ThemeMode::Dark;
+        let is_code = is_code_path(&file_path);
+        let is_markdown = markdown::is_markdown_path(&file_path);
+        let md_mode = if is_markdown {
+            self.markdown_mode
+        } else {
+            MarkdownViewMode::Plain
+        };
+        let is_typst_split = typst_view::is_typst_path(&file_path) && self.typst_split_view;
+        let is_svg_split = svg_view::is_svg_path(&file_path) && self.svg_split_view;
+        let is_md_split = is_markdown && md_mode == MarkdownViewMode::Split;
+        let has_split = is_typst_split || is_svg_split || is_md_split;
+
+        let (left_occ, right_occ) = self.dock_occupancy();
+        let full_col = (window.viewport_size().width.as_f32() - left_occ - right_occ).max(0.0);
+        let left_w = if has_split { geo.col_w } else { full_col };
+        let right_w = if has_split {
+            (full_col - geo.col_w - 1.0).max(240.0)
+        } else {
+            0.0
+        };
+
+        if is_typst_split {
+            self.schedule_typst_compile_source(
+                version_id,
+                target_text.clone(),
+                Some(file_path.clone()),
+                t.bg_canvas,
+                t.text_primary,
+                cx,
+            );
+        }
+
+        let scroll_view_h = Self::viewport_h(window).max(80.0);
+        let (removed_bg, removed_fg, added_bg, added_fg) = if is_dark {
+            (0x5c1d1dff_u32, 0xfca5a5ff_u32, 0x16422bff_u32, 0x86efacff_u32)
+        } else {
+            (0xfee2e2ff_u32, 0xb91c1cff_u32, 0xdcfce7ff_u32, 0x15803dff_u32)
+        };
+
+        let font_family = if is_code {
+            crate::theme::FONT_MONO
+        } else if is_markdown {
+            self.md_font.family()
+        } else {
+            crate::theme::FONT_TEXT
+        };
+        let scale = self.ui_scale;
+        let font_sz = PREVIEW_FONT_SIZE * scale;
+        let line_h = PREVIEW_LINE_HEIGHT * scale;
+        let top_pad = PREVIEW_TOP_PAD * scale;
+        let gutter_w = if is_code {
+            LINE_NUMBER_GUTTER_WIDTH * scale
+        } else {
+            0.0
+        };
+        let text_left_rel = (preview_text_left(geo) - left_occ).max(0.0);
+
+        let total_h = total_lines as f32 * line_h + top_pad * 2.0;
+        let max_scroll = (total_h - scroll_view_h).max(0.0);
+        let scroll = scroll_offset.clamp(0.0, max_scroll);
+
+        // Virtualize: build ONLY the rows visible in the viewport (~30-45 rows).
+        let start_row = ((scroll - top_pad).max(0.0) / line_h).floor() as usize;
+        let visible_count = (scroll_view_h / line_h).ceil() as usize + 3;
+        let end_row = (start_row + visible_count).min(total_lines);
+        let offset_y = top_pad + start_row as f32 * line_h - scroll;
+
+        // Track fenced code blocks up to `start_row` when rendering Markdown Live Preview.
+        let (mut in_md_fence, mut md_fence_lang) = if is_markdown && md_mode == MarkdownViewMode::Stacked {
+            let preview = self.history_preview.as_ref().unwrap();
+            let mut in_f = false;
+            let mut lang: Option<String> = None;
+            for line in preview.diff.lines.iter().take(start_row) {
+                if let [crate::history::DiffSegment::Unchanged(s)] = line.segments.as_slice() {
+                    if markdown::is_fence_line(s) {
+                        if in_f {
+                            in_f = false;
+                            lang = None;
+                        } else {
+                            in_f = true;
+                            lang = markdown::fence_language(s);
+                        }
+                    }
+                }
+            }
+            (in_f, lang)
+        } else {
+            (false, None)
+        };
+
+        let search_active = self.search_open && !self.search_query.is_empty();
+        let search_opts = self.search_options();
+        let search_query = self.search_query.clone();
+        let search_match_bg = if is_dark { 0xf59e0b66_u32 } else { 0xfde047aa_u32 };
+        let search_cur_line: Option<usize> = if search_active {
+            self.search_text_matches
+                .get(self.search_current)
+                .and_then(|m| {
+                    self.tabs
+                        .get(self.active_tab)
+                        .and_then(|tab| self.editors.get(&tab.id))
+                        .map(|ed| ed.char_to_line(ed.byte_to_char(m.start)) + 1)
+                })
+        } else {
+            None
+        };
+        let search_cur_bg = if is_dark { 0xf59e0bb8_u32 } else { 0xfacc15ee_u32 };
+
+        let preview = self.history_preview.as_ref().unwrap();
+        let row_elements: Vec<gpui::AnyElement> = (start_row..end_row)
+            .map(|idx| {
+                let line = &preview.diff.lines[idx];
+                // In Markdown Live Preview (Stacked) mode, render unchanged lines
+                // with full formatted Markdown (unless Ctrl+F is active on this line
+                // so search highlights remain clearly visible).
+                if is_markdown && md_mode == MarkdownViewMode::Stacked && !search_active {
+                    if let [crate::history::DiffSegment::Unchanged(s)] = line.segments.as_slice() {
+                        let is_fence = markdown::is_fence_line(s);
+                        let line_in_code = in_md_fence && !is_fence;
+                        let lang_for_line = md_fence_lang.clone();
+                        if is_fence {
+                            if in_md_fence {
+                                in_md_fence = false;
+                                md_fence_lang = None;
+                            } else {
+                                in_md_fence = true;
+                                md_fence_lang = markdown::fence_language(s);
+                            }
+                        }
+                        return div()
+                            .w_full()
+                            .pl(px(text_left_rel))
+                            .pr(rem(16.))
+                            .child(markdown::render_markdown_wrapped_row(
+                                s,
+                                0,
+                                s,
+                                true,
+                                line_in_code,
+                                lang_for_line.as_deref(),
+                                is_dark,
+                                markdown::QuotePos::default(),
+                                line_h,
+                                font_sz,
+                                self.md_font.family(),
+                                false,
+                                &t,
+                                None,
+                            ))
+                            .into_any_element();
+                    }
+                }
+
+                let is_cur_match_line = search_cur_line.is_some() && line.line_no == search_cur_line;
+                let hl_bg = if is_cur_match_line {
+                    search_cur_bg
+                } else {
+                    search_match_bg
+                };
+                let make_text = |s: &str| -> gpui::AnyElement {
+                    if search_active {
+                        if let Ok(ms) = find_text_matches(s, &search_query, search_opts, None) {
+                            if !ms.is_empty() {
+                                let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = ms
+                                    .into_iter()
+                                    .map(|m| {
+                                        (
+                                            m.start..m.end,
+                                            HighlightStyle {
+                                                background_color: Some(Hsla::from(rgba(hl_bg))),
+                                                ..Default::default()
+                                            },
+                                        )
+                                    })
+                                    .collect();
+                                return StyledText::new(s.to_string())
+                                    .with_highlights(highlights)
+                                    .into_any_element();
+                            }
+                        }
+                    }
+                    div().child(s.to_string()).into_any_element()
+                };
+
+                let line_label = line.line_no.map(|n| n.to_string()).unwrap_or_default();
+                div()
+                    .w_full()
+                    .h(px(line_h))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .when(is_code, |row| {
+                        row.child(
+                            div()
+                                .w(px(gutter_w))
+                                .flex_shrink_0()
+                                .pr(rem(24.))
+                                .pl(rem(8.))
+                                .text_right()
+                                .font_family(crate::theme::FONT_MONO)
+                                .text_sm()
+                                .text_color(rgba(t.text_secondary))
+                                .child(line_label),
+                        )
+                    })
+                    .when(!is_code, |row| {
+                        row.pl(px(text_left_rel))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .pr(rem(16.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .font_family(font_family)
+                            .text_size(px(font_sz))
+                            .children(line.segments.iter().map(|seg| match seg {
+                                crate::history::DiffSegment::Unchanged(s) => div()
+                                    .flex_shrink_0()
+                                    .text_color(rgba(t.text_primary))
+                                    .child(make_text(s))
+                                    .into_any_element(),
+                                crate::history::DiffSegment::Removed(s) => div()
+                                    .flex_shrink_0()
+                                    .px(rem(3.))
+                                    .rounded(rem(4.))
+                                    .bg(rgba(removed_bg))
+                                    .text_color(rgba(removed_fg))
+                                    .line_through()
+                                    .child(make_text(s))
+                                    .into_any_element(),
+                                crate::history::DiffSegment::Added(s) => div()
+                                    .flex_shrink_0()
+                                    .px(rem(3.))
+                                    .rounded(rem(4.))
+                                    .bg(rgba(added_bg))
+                                    .text_color(rgba(added_fg))
+                                    .child(make_text(s))
+                                    .into_any_element(),
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let right_split_pane: Option<gpui::AnyElement> = if is_typst_split {
+            Some(typst_view::render_typst_preview_pane(
+                self.typst_compiled_doc.as_ref(),
+                right_w,
+                self.typst_selection,
+                self.typst_error_copied,
+                self.typst_page_bounds.clone(),
+                root.clone(),
+                &t,
+            ))
+        } else if is_svg_split {
+            let tab_id = self.tabs.get(self.active_tab).map(|tab| tab.id).unwrap_or(0);
+            Some(self.render_svg_preview_pane(tab_id, &target_text, cx))
+        } else if is_md_split {
+            // Render the historical Markdown version's visible lines in lockstep.
+            let target_lines: Vec<&str> = target_text.lines().collect();
+            let md_start = start_row.min(target_lines.len());
+            let md_end = end_row.min(target_lines.len());
+            let mut in_f = false;
+            let mut lang: Option<String> = None;
+            for &lt in target_lines.iter().take(md_start) {
+                if markdown::is_fence_line(lt) {
+                    if in_f {
+                        in_f = false;
+                        lang = None;
+                    } else {
+                        in_f = true;
+                        lang = markdown::fence_language(lt);
+                    }
+                }
+            }
+            let md_rows: Vec<gpui::AnyElement> = target_lines[md_start..md_end]
+                .iter()
+                .map(|&lt| {
+                    let is_fence = markdown::is_fence_line(lt);
+                    let line_in_code = in_f && !is_fence;
+                    let lang_for_line = lang.clone();
+                    if is_fence {
+                        if in_f {
+                            in_f = false;
+                            lang = None;
+                        } else {
+                            in_f = true;
+                            lang = markdown::fence_language(lt);
+                        }
+                    }
+                    markdown::render_markdown_wrapped_row(
+                        lt,
+                        0,
+                        lt,
+                        true,
+                        line_in_code,
+                        lang_for_line.as_deref(),
+                        is_dark,
+                        markdown::QuotePos::default(),
+                        line_h,
+                        font_sz,
+                        self.md_font.family(),
+                        false,
+                        &t,
+                        None,
+                    )
+                })
+                .collect();
+            let root_wheel_r = root.clone();
+            Some(
+                div()
+                    .id("history-md-split-pane")
+                    .relative()
+                    .w_full()
+                    .h_full()
+                    .overflow_hidden()
+                    .bg(rgba(t.bg_canvas))
+                    .on_scroll_wheel(move |ev: &ScrollWheelEvent, _, cx| {
+                        let dy = match ev.delta {
+                            ScrollDelta::Pixels(p) => p.y.as_f32(),
+                            ScrollDelta::Lines(p) => p.y * line_h * 2.5,
+                        };
+                        let _ = root_wheel_r.update(cx, |root, cx| {
+                            root.scroll_history_diff(dy, scroll_view_h, cx);
+                        });
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .right(px(0.))
+                            .top(px(offset_y))
+                            .px(px(MIN_COLUMN_MARGIN))
+                            .flex()
+                            .flex_col()
+                            .children(md_rows),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let root_wheel = root.clone();
+        div()
+            .id("history-diff-viewport")
+            .ml(px(left_occ))
+            .w(px(full_col))
+            .h_full()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(rgba(t.bg_canvas))
+            .flex()
+            .flex_row()
+            .child(
+                div()
+                    .id("history-diff-scroll")
+                    .relative()
+                    .w(px(left_w))
+                    .h_full()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .on_scroll_wheel(move |ev: &ScrollWheelEvent, _, cx| {
+                        let dy = match ev.delta {
+                            ScrollDelta::Pixels(p) => p.y.as_f32(),
+                            ScrollDelta::Lines(p) => p.y * line_h * 2.5,
+                        };
+                        let _ = root_wheel.update(cx, |root, cx| {
+                            root.scroll_history_diff(dy, scroll_view_h, cx);
+                        });
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .right(px(0.))
+                            .top(px(offset_y))
+                            .flex()
+                            .flex_col()
+                            .children(row_elements),
+                    ),
+            )
+            .when_some(right_split_pane, |container, pane| {
+                container
+                    .child(
+                        div()
+                            .w(px(1.))
+                            .h_full()
+                            .flex_shrink_0()
+                            .bg(rgba(t.border_subtle)),
+                    )
+                    .child(
+                        div()
+                            .w(px(right_w))
+                            .h_full()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(pane),
+                    )
+            })
+            .into_any_element()
+    }
+
     fn render_preview(
         &mut self,
         root: WeakEntity<RootView>,
@@ -5908,6 +6797,9 @@ impl RootView {
         if viewer_kind(image_path.as_deref()) == ViewerKind::Pdf {
             let Some(path) = image_path.as_deref() else { unreachable!("pdf viewer requires a file path"); };
             return self.render_pdf_preview(path, root, window, cx);
+        }
+        if self.history_preview.is_some() {
+            return self.render_history_diff_preview(root, geo, window, cx);
         }
         let t = *crate::theme::active(cx);
         let is_svg_split = (image_path.as_deref().is_some_and(svg_view::is_svg_path)
@@ -6189,14 +7081,16 @@ impl RootView {
                     (false, None)
                 };
 
+            let all_sels = ed.all_selection_ranges();
+            let all_cursor_chars = ed.all_cursor_positions();
             let mut cached_line_no: Option<usize> = None;
             let mut cached_line_text = String::new();
             let mut cached_spans: Vec<(u32, usize, usize)> = Vec::new();
-            let mut cached_sel_bytes: Option<(usize, usize)> = None;
+            let mut cached_sel_bytes: Vec<(usize, usize)> = Vec::new();
+            let mut cached_cursor_bytes: Vec<usize> = Vec::new();
             let mut cached_indent_guides: usize = 0;
             let mut cached_in_code_block = in_code_block;
             let mut cached_code_lang = code_block_lang.clone();
-            let mut caret_placed = false;
 
             for row_idx in start_row..end_row {
                 let (buffer_line, rs, re) = if let Some(wrap) = &wrap_cache {
@@ -6249,23 +7143,41 @@ impl RootView {
                     } else {
                         Vec::new()
                     };
-                    cached_sel_bytes = sel_chars.and_then(|(a, b)| {
-                        if buffer_line >= ed.len_lines() {
-                            return None;
-                        }
+                    cached_sel_bytes.clear();
+                    cached_cursor_bytes.clear();
+                    if buffer_line < ed.len_lines() {
                         let ls = ed.line_start_char(buffer_line);
                         let llen = ed.line_char_len(buffer_line);
-                        let o0 = a.max(ls);
-                        let o1 = b.min(ls + llen);
-                        if o0 >= o1 {
-                            None
-                        } else {
-                            Some((
-                                EditorState::col_to_bytes(&cached_line_text, o0 - ls),
-                                EditorState::col_to_bytes(&cached_line_text, o1 - ls),
-                            ))
+                        let le = ls + llen;
+                        for &(a, b) in &all_sels {
+                            if b <= ls {
+                                continue;
+                            }
+                            if a >= le {
+                                break;
+                            }
+                            let o0 = a.max(ls);
+                            let o1 = b.min(le);
+                            if o0 < o1 {
+                                cached_sel_bytes.push((
+                                    EditorState::col_to_bytes(&cached_line_text, o0 - ls),
+                                    EditorState::col_to_bytes(&cached_line_text, o1 - ls),
+                                ));
+                            }
                         }
-                    });
+                        for &cpos in &all_cursor_chars {
+                            if cpos < ls {
+                                continue;
+                            }
+                            if cpos > le {
+                                break;
+                            }
+                            cached_cursor_bytes.push(EditorState::col_to_bytes(
+                                &cached_line_text,
+                                cpos - ls,
+                            ));
+                        }
+                    }
                 }
 
                 let row_rs = rs.min(cached_line_text.len());
@@ -6276,15 +7188,24 @@ impl RootView {
                 } else {
                     Vec::new()
                 };
-                let row_contains_cursor = row_rs <= cur_byte && cur_byte <= row_re;
-                let needs_caret = !caret_placed && buffer_line == cur_line && row_contains_cursor;
-                let sel_on_row = cached_sel_bytes.and_then(|(s0, s1)| {
-                    let a = s0.max(row_rs);
-                    let b = s1.min(row_re);
-                    (a < b).then(|| (a - row_rs, b - row_rs))
-                });
+                let is_last_row_of_line = row_re >= cached_line_text.len();
+                let cursors_on_row: Vec<usize> = cached_cursor_bytes
+                    .iter()
+                    .copied()
+                    .filter(|&cb| {
+                        row_rs <= cb && (cb < row_re || (is_last_row_of_line && cb == row_re))
+                    })
+                    .collect();
+                let sels_on_row: Vec<(usize, usize)> = cached_sel_bytes
+                    .iter()
+                    .filter_map(|&(s0, s1)| {
+                        let a = s0.max(row_rs);
+                        let b = s1.min(row_re);
+                        (a < b).then(|| (a - row_rs, b - row_rs))
+                    })
+                    .collect();
 
-                let (caret, sel_px) = if needs_caret || sel_on_row.is_some() {
+                let (carets, sels_px) = if !cursors_on_row.is_empty() || !sels_on_row.is_empty() {
                     let shaped = if row_slice.is_empty() {
                         None
                     } else {
@@ -6303,24 +7224,29 @@ impl RootView {
                             },
                         ))
                     };
-                    let caret = if needs_caret {
-                        let rel = (cur_byte - row_rs).min(row_slice.len());
-                        let x = shaped
-                            .as_ref()
-                            .map(|sh| sh.x_for_index(rel).as_f32())
-                            .unwrap_or(0.0);
-                        caret_placed = true;
-                        Some((x, (font_sz + 4.0 * scale).min(line_h - 2.0)))
+                    let ch = (font_sz + 4.0 * scale).min(line_h - 2.0);
+                    let carets: Vec<(f32, f32)> = cursors_on_row
+                        .into_iter()
+                        .map(|cb| {
+                            let rel = (cb - row_rs).min(row_slice.len());
+                            let x = shaped
+                                .as_ref()
+                                .map(|sh| sh.x_for_index(rel).as_f32())
+                                .unwrap_or(0.0);
+                            (x, ch)
+                        })
+                        .collect();
+                    let sels_px: Vec<(f32, f32)> = if let Some(sh) = shaped.as_ref() {
+                        sels_on_row
+                            .into_iter()
+                            .map(|(a, b)| (sh.x_for_index(a).as_f32(), sh.x_for_index(b).as_f32()))
+                            .collect()
                     } else {
-                        None
+                        Vec::new()
                     };
-                    let sel_px = sel_on_row.and_then(|(a, b)| {
-                        let sh = shaped.as_ref()?;
-                        Some((sh.x_for_index(a).as_f32(), sh.x_for_index(b).as_f32()))
-                    });
-                    (caret, sel_px)
+                    (carets, sels_px)
                 } else {
-                    (None, None)
+                    (Vec::new(), Vec::new())
                 };
 
                 visible_rows.push(VisibleRow {
@@ -6329,11 +7255,11 @@ impl RootView {
                     highlights,
                     buffer_line,
                     is_first_wrap_row: row_rs == 0,
-                    is_last_wrap_row: row_re >= cached_line_text.len(),
+                    is_last_wrap_row: is_last_row_of_line,
                     in_code_block: cached_in_code_block,
                     code_lang: cached_code_lang.clone(),
-                    caret,
-                    sel_px,
+                    carets,
+                    sels_px,
                     indent_guides: if row_rs == 0 { cached_indent_guides } else { 0 },
                 });
             }
@@ -6347,8 +7273,8 @@ impl RootView {
                 is_last_wrap_row: true,
                 in_code_block: false,
                 code_lang: None,
-                caret: Some((0.0, caret_h)),
-                sel_px: None,
+                carets: vec![(0.0, caret_h)],
+                sels_px: Vec::new(),
                 indent_guides: 0,
             });
         }
@@ -6526,15 +7452,22 @@ impl RootView {
                         move |ev: &MouseDownEvent, window, cx| {
                             window.focus(&fh, cx);
                             let _ = root.update(cx, |root, cx| {
+                                let is_multi = (ev.modifiers.control
+                                    || ev.modifiers.platform
+                                    || ev.modifiers.alt)
+                                    && ev.click_count <= 1;
                                 root.position_from_point(
                                     ev.position.x.as_f32(),
                                     ev.position.y.as_f32(),
                                     window,
-                                    ev.modifiers.shift && ev.click_count <= 1,
+                                    ev.modifiers.shift && ev.click_count <= 1 && !is_multi,
+                                    is_multi,
+                                    false,
                                     cx,
                                 );
                                 if ev.click_count == 2 {
                                     root.mouse_select = false;
+                                    root.mouse_multi_select = false;
                                     if let Some(ed) = root.active_editor_mut() {
                                         ed.select_word_at_cursor();
                                     }
@@ -6542,6 +7475,7 @@ impl RootView {
                                     cx.notify();
                                 } else if ev.click_count >= 3 {
                                     root.mouse_select = false;
+                                    root.mouse_multi_select = false;
                                     if let Some(ed) = root.active_editor_mut() {
                                         ed.select_line_at_cursor();
                                     }
@@ -6549,6 +7483,7 @@ impl RootView {
                                     cx.notify();
                                 } else {
                                     root.mouse_select = true;
+                                    root.mouse_multi_select = is_multi;
                                 }
                             });
                         }
@@ -6556,11 +7491,14 @@ impl RootView {
                     .on_mouse_move(cx.listener(
                         |this, ev: &gpui::MouseMoveEvent, window, cx| {
                             if this.mouse_select {
+                                let multi_ext = this.mouse_multi_select;
                                 this.position_from_point(
                                     ev.position.x.as_f32(),
                                     ev.position.y.as_f32(),
                                     window,
-                                    true,
+                                    !multi_ext,
+                                    false,
+                                    multi_ext,
                                     cx,
                                 );
                             }
@@ -6628,7 +7566,8 @@ impl RootView {
                                         // active cursor line shows raw symbols.
                                         if md_mode == MarkdownViewMode::Stacked
                                             && row.buffer_line != cur_line
-                                            && row.sel_px.is_none()
+                                            && row.sels_px.is_empty()
+                                            && row.carets.is_empty()
                                         {
                                             let full_line = ed
                                                 .filter(|e| row.buffer_line < e.len_lines())
@@ -6769,17 +7708,16 @@ impl RootView {
                                             .text_size(px(font_sz))
                                             .font_weight(FontWeight::NORMAL)
                                             .text_color(rgba(t.text_primary))
-                                            .when_some(row.sel_px, |r, range| {
-                                                let (x0, x1) = range;
-                                                r.child(
+                                            .when(!row.sels_px.is_empty(), |r| {
+                                                r.children(row.sels_px.into_iter().map(|(x0, x1)| {
                                                     div()
                                                         .absolute()
                                                         .left(px(x0))
                                                         .top(px(0.))
                                                         .w(px((x1 - x0).max(0.0)))
                                                         .h_full()
-                                                        .bg(rgba(t.selection)),
-                                                )
+                                                        .bg(rgba(t.selection))
+                                                }))
                                             })
                                             .when(row.indent_guides > 0 && indent_step_px > 0.0, |r| {
                                                 r.children((0..row.indent_guides).map(|k| {
@@ -6793,23 +7731,17 @@ impl RootView {
                                                 }))
                                             })
                                             .child(styled)
-                                            .when_some(
-                                                row.caret.filter(|_| show_caret),
-                                                |r, (x, h)| {
-                                                    r.child(
-                                                        div()
-                                                            .absolute()
-                                                            .left(px(x))
-                                                            .top(px(
-                                                                (line_h - h)
-                                                                    / 2.0,
-                                                            ))
-                                                            .w(px(1.5))
-                                                            .h(px(h))
-                                                            .bg(rgba(t.text_primary)),
-                                                    )
-                                                },
-                                            )
+                                            .when(show_caret && !row.carets.is_empty(), |r| {
+                                                r.children(row.carets.into_iter().map(|(x, h)| {
+                                                    div()
+                                                        .absolute()
+                                                        .left(px(x))
+                                                        .top(px((line_h - h) / 2.0))
+                                                        .w(px(1.5))
+                                                        .h(px(h))
+                                                        .bg(rgba(t.text_primary))
+                                                }))
+                                            })
                                             .into_any_element()
                                     }))
                                     )

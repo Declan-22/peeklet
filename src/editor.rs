@@ -147,10 +147,12 @@ pub fn byte_for_x(text: &str, x: f32, width_of: &mut dyn FnMut(&str) -> f32) -> 
 
 pub struct EditorState {
     text: Rope,
-    /// Cursor as a character index into the whole buffer (selection head).
+    /// Primary cursor as a character index into the whole buffer (selection head).
     cursor: usize,
-    /// Selection anchor (char index), if any. Head is always `cursor`.
+    /// Primary selection anchor (char index), if any. Head is always `cursor`.
     sel_anchor: Option<usize>,
+    /// Secondary `(anchor, head)` cursors for multi-cursor / multi-selection editing.
+    extra_selections: Vec<(Option<usize>, usize)>,
     undo: Vec<Rope>,
     redo: Vec<Rope>,
 }
@@ -161,6 +163,7 @@ impl EditorState {
             text: Rope::new(),
             cursor: 0,
             sel_anchor: None,
+            extra_selections: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -208,14 +211,240 @@ impl EditorState {
     #[allow(dead_code)]
     pub fn collapse(&mut self) {
         self.sel_anchor = None;
+        self.extra_selections.clear();
+    }
+
+    pub fn has_multi_cursors(&self) -> bool {
+        !self.extra_selections.is_empty()
+    }
+
+    pub fn clear_extra_cursors(&mut self) {
+        self.extra_selections.clear();
+    }
+
+    /// All active non-empty `(start, end)` char selection ranges, sorted ascending.
+    pub fn all_selection_ranges(&self) -> Vec<(usize, usize)> {
+        let len = self.len_chars();
+        let mut out = Vec::with_capacity(1 + self.extra_selections.len());
+        if let Some(r) = self.selection_range() {
+            out.push(r);
+        }
+        for &(anc, cur) in &self.extra_selections {
+            if let Some(a) = anc {
+                let a = a.min(len);
+                let c = cur.min(len);
+                if a != c {
+                    out.push((a.min(c), a.max(c)));
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// All active cursor head char indices (primary + secondary), sorted ascending.
+    pub fn all_cursor_positions(&self) -> Vec<usize> {
+        let len = self.len_chars();
+        let mut out = Vec::with_capacity(1 + self.extra_selections.len());
+        out.push(self.cursor.min(len));
+        for &(_, cur) in &self.extra_selections {
+            out.push(cur.min(len));
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Replace all cursors with a list of `(start, end)` char selection ranges
+    /// (e.g. "Select All Matches").
+    pub fn set_multi_selections(&mut self, ranges: Vec<(usize, usize)>) {
+        let max = self.len_chars();
+        let mut clean: Vec<(usize, usize)> = ranges
+            .into_iter()
+            .map(|(a, b)| (a.min(max), b.min(max)))
+            .collect();
+        clean.sort_unstable();
+        clean.dedup();
+        if clean.is_empty() {
+            return;
+        }
+        let (s0, e0) = clean[0];
+        self.sel_anchor = if s0 == e0 { None } else { Some(s0) };
+        self.cursor = e0;
+        self.extra_selections = clean[1..]
+            .iter()
+            .map(|&(s, e)| (if s == e { None } else { Some(s) }, e))
+            .collect();
+    }
+
+    /// Add (or toggle off) a secondary cursor at `(line, byte)` (used by Ctrl+Click / Alt+Click).
+    pub fn add_cursor_line_byte(&mut self, line: usize, byte: usize) {
+        let pos = self.line_byte_to_char(line, byte);
+        // If clicking right on an existing extra cursor, remove it.
+        if let Some(idx) = self.extra_selections.iter().position(|&(_, c)| c == pos) {
+            self.extra_selections.remove(idx);
+            return;
+        }
+        if pos == self.cursor && !self.extra_selections.is_empty() {
+            let (a, c) = self.extra_selections.remove(0);
+            self.sel_anchor = a;
+            self.cursor = c;
+            return;
+        }
+        if pos != self.cursor {
+            self.extra_selections.push((None, pos));
+        }
+    }
+
+    /// Extend the most recently added cursor (during Ctrl+Click drag).
+    pub fn extend_last_cursor_line_byte(&mut self, line: usize, byte: usize) {
+        let pos = self.line_byte_to_char(line, byte);
+        if let Some((anc, cur)) = self.extra_selections.last_mut() {
+            if anc.is_none() {
+                *anc = Some(*cur);
+            }
+            *cur = pos;
+        } else {
+            self.prepare_extend();
+            self.cursor = pos;
+        }
+    }
+
+    /// Add a cursor on the line directly above (`dir < 0`) or below (`dir > 0`)
+    /// the topmost/bottommost active cursor, preserving column (`Ctrl+Shift+Up/Down`).
+    pub fn add_cursor_vertical(&mut self, dir: i32) -> bool {
+        let total = self.len_lines();
+        if total == 0 {
+            return false;
+        }
+        // Pick the extreme cursor in the requested direction so repeated presses stack cleanly.
+        let all = self.all_cursor_positions();
+        let seed_char = if dir < 0 { *all.first().unwrap() } else { *all.last().unwrap() };
+        let seed_line = self.text.char_to_line(seed_char);
+        let seed_col = seed_char - self.text.line_to_char(seed_line);
+        let target_line = if dir < 0 {
+            if seed_line == 0 {
+                return false;
+            }
+            seed_line - 1
+        } else {
+            if seed_line + 1 >= total {
+                return false;
+            }
+            seed_line + 1
+        };
+        let target_len = Self::line_chars(&self.text, target_line);
+        let target_char = self.text.line_to_char(target_line) + seed_col.min(target_len);
+        if target_char == self.cursor || self.extra_selections.iter().any(|&(_, c)| c == target_char)
+        {
+            return false;
+        }
+        self.extra_selections.push((None, target_char));
+        true
+    }
+
+    /// `Ctrl+D`: if the primary cursor has no selection, select the word under it;
+    /// otherwise find the next unselected occurrence of the primary selection and
+    /// add it to multi-selections.
+    pub fn select_next_occurrence(&mut self) -> bool {
+        let Some((p0, p1)) = self.selection_range() else {
+            self.select_word_at_cursor();
+            return self.selection_range().is_some();
+        };
+        let needle: String = self.text.slice(p0..p1).chars().collect();
+        if needle.is_empty() {
+            return false;
+        }
+        let haystack = self.text.to_string();
+        let existing = self.all_selection_ranges();
+        let search_after_char = existing.last().map(|&(_, e)| e).unwrap_or(p1);
+        let start_byte = self.char_to_byte(search_after_char);
+
+        let find_from = |from_byte: usize| -> Option<(usize, usize)> {
+            let mut offset = from_byte;
+            while offset <= haystack.len() {
+                let rel = haystack[offset..].find(&needle)?;
+                let b0 = offset + rel;
+                let b1 = b0 + needle.len();
+                let c0 = self.byte_to_char(b0);
+                let c1 = self.byte_to_char(b1);
+                if !existing.iter().any(|&(a, b)| a == c0 && b == c1) {
+                    return Some((c0, c1));
+                }
+                offset = b1.max(offset + 1);
+            }
+            None
+        };
+
+        let found = find_from(start_byte).or_else(|| find_from(0));
+        if let Some((c0, c1)) = found {
+            self.extra_selections.push((Some(c0), c1));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn line_byte_to_char(&self, line: usize, byte: usize) -> usize {
+        let line = line.min(self.len_lines().saturating_sub(1));
+        let text = Self::line_string(&self.text, line);
+        let byte = byte.min(text.len());
+        let mut col = 0;
+        for (b, _) in text.char_indices() {
+            if b >= byte {
+                break;
+            }
+            col += 1;
+        }
+        if byte == text.len() {
+            col = text.chars().count();
+        }
+        self.text.line_to_char(line) + col
+    }
+
+    /// Normalize & merge any colliding/overlapping cursors after movement.
+    fn normalize_cursors(&mut self) {
+        if self.extra_selections.is_empty() {
+            return;
+        }
+        let len = self.len_chars();
+        let mut all = Vec::with_capacity(1 + self.extra_selections.len());
+        all.push((self.sel_anchor.map(|a| a.min(len)), self.cursor.min(len)));
+        for &(a, c) in &self.extra_selections {
+            all.push((a.map(|x| x.min(len)), c.min(len)));
+        }
+        all.sort_by_key(|&(a, c)| (a.map_or(c, |x| x.min(c)), c));
+        let mut merged: Vec<(Option<usize>, usize)> = Vec::with_capacity(all.len());
+        for (a, c) in all {
+            let clean_a = a.filter(|&x| x != c);
+            if let Some(&(prev_a, prev_c)) = merged.last() {
+                let p_lo = prev_a.map_or(prev_c, |x| x.min(prev_c));
+                let p_hi = prev_a.map_or(prev_c, |x| x.max(prev_c));
+                let c_lo = clean_a.map_or(c, |x| x.min(c));
+                let c_hi = clean_a.map_or(c, |x| x.max(c));
+                if c_lo < p_hi || (c_lo == p_lo && c_hi == p_hi) {
+                    let lo = p_lo.min(c_lo);
+                    let hi = p_hi.max(c_hi);
+                    *merged.last_mut().unwrap() = (if lo == hi { None } else { Some(lo) }, hi);
+                    continue;
+                }
+            }
+            merged.push((clean_a, c));
+        }
+        let (a0, c0) = merged.remove(0);
+        self.sel_anchor = a0;
+        self.cursor = c0;
+        self.extra_selections = merged;
     }
 
     pub fn select_all(&mut self) {
+        self.extra_selections.clear();
         self.sel_anchor = Some(0);
         self.cursor = self.len_chars();
     }
 
     pub fn select_char_range(&mut self, start: usize, end: usize) {
+        self.extra_selections.clear();
         let max = self.len_chars();
         let s = start.min(max);
         let e = end.min(max);
@@ -281,8 +510,19 @@ impl EditorState {
     }
 
     pub fn selected_text(&self) -> Option<String> {
-        let (a, b) = self.selection_range()?;
-        Some(self.text.slice(a..b).chars().collect())
+        if self.extra_selections.is_empty() {
+            let (a, b) = self.selection_range()?;
+            return Some(self.text.slice(a..b).chars().collect());
+        }
+        let ranges = self.all_selection_ranges();
+        if ranges.is_empty() {
+            return None;
+        }
+        let parts: Vec<String> = ranges
+            .into_iter()
+            .map(|(a, b)| self.text.slice(a..b).chars().collect())
+            .collect();
+        Some(parts.join("\n"))
     }
 
     /// Remove the selected range without committing (callers commit first).
@@ -298,10 +538,72 @@ impl EditorState {
     }
 
     pub fn delete_selection(&mut self) {
-        if let Some((a, b)) = self.selection_range() {
-            self.commit();
-            self.remove_range(a, b);
+        if self.extra_selections.is_empty() {
+            if let Some((a, b)) = self.selection_range() {
+                self.commit();
+                self.remove_range(a, b);
+            }
+            return;
         }
+        let ranges = self.all_selection_ranges();
+        if ranges.is_empty() {
+            return;
+        }
+        self.commit();
+        self.apply_multi_edit(|_, lo, hi| (lo, hi, ""));
+    }
+
+    /// Apply a simultaneous edit across primary + all secondary cursors in one
+    /// undo step. `op(idx, lo, hi)` returns `(del_start, del_end, replacement)`
+    /// in pre-edit char coordinates; edits are applied back-to-front and all
+    /// resulting cursors are updated accurately.
+    fn apply_multi_edit<'a, F>(&mut self, mut op: F)
+    where
+        F: FnMut(usize, usize, usize) -> (usize, usize, &'a str),
+    {
+        self.normalize_cursors();
+        let len = self.len_chars();
+        let mut all: Vec<(usize, usize)> = Vec::with_capacity(1 + self.extra_selections.len());
+        let p_lo = self.sel_anchor.map_or(self.cursor, |a| a.min(self.cursor)).min(len);
+        let p_hi = self.sel_anchor.map_or(self.cursor, |a| a.max(self.cursor)).min(len);
+        all.push((p_lo, p_hi));
+        for &(a, c) in &self.extra_selections {
+            let lo = a.map_or(c, |x| x.min(c)).min(len);
+            let hi = a.map_or(c, |x| x.max(c)).min(len);
+            all.push((lo, hi));
+        }
+
+        // Compute concrete edits in ascending order, then apply descending.
+        let mut edits: Vec<(usize, usize, String)> = Vec::with_capacity(all.len());
+        for (i, &(lo, hi)) in all.iter().enumerate() {
+            let (ds, de, rep) = op(i, lo, hi);
+            edits.push((ds.min(len), de.min(len), rep.to_string()));
+        }
+
+        // Apply back-to-front so earlier indices stay valid.
+        for (ds, de, rep) in edits.iter().rev() {
+            if ds < de {
+                self.text.remove(*ds..*de);
+            }
+            if !rep.is_empty() {
+                self.text.insert(*ds, rep);
+            }
+        }
+
+        // Compute new cursor positions left-to-right accounting for cumulative delta.
+        let mut delta: isize = 0;
+        let mut new_cursors: Vec<usize> = Vec::with_capacity(edits.len());
+        for (ds, de, rep) in &edits {
+            let rep_chars = rep.chars().count();
+            let pos = (*ds as isize + delta + rep_chars as isize).max(0) as usize;
+            new_cursors.push(pos.min(self.len_chars()));
+            delta += rep_chars as isize - (*de - *ds) as isize;
+        }
+
+        self.sel_anchor = None;
+        self.cursor = new_cursors[0];
+        self.extra_selections = new_cursors[1..].iter().map(|&c| (None, c)).collect();
+        self.normalize_cursors();
     }
 
     // ----- editing -----
@@ -317,6 +619,11 @@ impl EditorState {
 
     pub fn insert_str(&mut self, s: &str) {
         if s.is_empty() {
+            return;
+        }
+        if !self.extra_selections.is_empty() {
+            self.commit();
+            self.apply_multi_edit(|_, lo, hi| (lo, hi, s));
             return;
         }
         self.commit();
@@ -362,6 +669,19 @@ impl EditorState {
     }
 
     pub fn backspace(&mut self) {
+        if !self.extra_selections.is_empty() {
+            self.commit();
+            self.apply_multi_edit(|_, lo, hi| {
+                if lo < hi {
+                    (lo, hi, "")
+                } else if lo > 0 {
+                    (lo - 1, lo, "")
+                } else {
+                    (lo, lo, "")
+                }
+            });
+            return;
+        }
         if let Some((a, b)) = self.selection_range() {
             self.commit();
             self.remove_range(a, b);
@@ -378,6 +698,20 @@ impl EditorState {
     }
 
     pub fn delete_forward(&mut self) {
+        if !self.extra_selections.is_empty() {
+            let len = self.len_chars();
+            self.commit();
+            self.apply_multi_edit(|_, lo, hi| {
+                if lo < hi {
+                    (lo, hi, "")
+                } else if hi < len {
+                    (hi, hi + 1, "")
+                } else {
+                    (hi, hi, "")
+                }
+            });
+            return;
+        }
         if let Some((a, b)) = self.selection_range() {
             self.commit();
             self.remove_range(a, b);
@@ -394,54 +728,183 @@ impl EditorState {
 
     // ----- movement (extend = hold selection) -----
 
-    pub fn move_left(&mut self, extend: bool) {
+    fn move_one_left(anc: &mut Option<usize>, cur: &mut usize, extend: bool) {
         if !extend {
-            if let Some((a, _)) = self.selection_range() {
-                self.cursor = a;
-                self.sel_anchor = None;
-                return;
+            if let Some(a) = *anc {
+                if a != *cur {
+                    *cur = a.min(*cur);
+                    *anc = None;
+                    return;
+                }
             }
-        } else {
-            self.prepare_extend();
+            *anc = None;
+        } else if anc.is_none() {
+            *anc = Some(*cur);
         }
-        if self.cursor > 0 {
-            self.cursor -= 1;
+        if *cur > 0 {
+            *cur -= 1;
         }
+    }
+
+    fn move_one_right(anc: &mut Option<usize>, cur: &mut usize, len: usize, extend: bool) {
+        if !extend {
+            if let Some(a) = *anc {
+                if a != *cur {
+                    *cur = a.max(*cur);
+                    *anc = None;
+                    return;
+                }
+            }
+            *anc = None;
+        } else if anc.is_none() {
+            *anc = Some(*cur);
+        }
+        if *cur < len {
+            *cur += 1;
+        }
+    }
+
+    pub fn move_left(&mut self, extend: bool) {
+        Self::move_one_left(&mut self.sel_anchor, &mut self.cursor, extend);
+        for (anc, cur) in &mut self.extra_selections {
+            Self::move_one_left(anc, cur, extend);
+        }
+        self.normalize_cursors();
     }
 
     pub fn move_right(&mut self, extend: bool) {
-        if !extend {
-            if let Some((_, b)) = self.selection_range() {
-                self.cursor = b;
-                self.sel_anchor = None;
-                return;
+        let len = self.len_chars();
+        Self::move_one_right(&mut self.sel_anchor, &mut self.cursor, len, extend);
+        for (anc, cur) in &mut self.extra_selections {
+            Self::move_one_right(anc, cur, len, extend);
+        }
+        self.normalize_cursors();
+    }
+
+    fn word_left_pos(text: &Rope, pos: usize) -> usize {
+        let mut p = pos.min(text.len_chars());
+        if p == 0 {
+            return 0;
+        }
+        let kind = |c: char| -> u8 {
+            if c.is_alphanumeric() || c == '_' {
+                0
+            } else if c.is_whitespace() {
+                1
+            } else {
+                2
             }
-        } else {
-            self.prepare_extend();
+        };
+        // Skip whitespace/newlines immediately to the left.
+        while p > 0 && kind(text.char(p - 1)) == 1 {
+            p -= 1;
+            if p > 0 && text.char(p) == '\n' {
+                return p;
+            }
         }
-        if self.cursor < self.len_chars() {
-            self.cursor += 1;
+        if p == 0 {
+            return 0;
         }
+        let target = kind(text.char(p - 1));
+        while p > 0 && kind(text.char(p - 1)) == target {
+            p -= 1;
+        }
+        p
+    }
+
+    fn word_right_pos(text: &Rope, pos: usize) -> usize {
+        let len = text.len_chars();
+        let mut p = pos.min(len);
+        if p >= len {
+            return len;
+        }
+        let kind = |c: char| -> u8 {
+            if c.is_alphanumeric() || c == '_' {
+                0
+            } else if c.is_whitespace() {
+                1
+            } else {
+                2
+            }
+        };
+        let target = kind(text.char(p));
+        while p < len && kind(text.char(p)) == target {
+            p += 1;
+        }
+        if target != 1 {
+            while p < len && text.char(p) != '\n' && kind(text.char(p)) == 1 {
+                p += 1;
+            }
+        }
+        p
+    }
+
+    /// Word-jump left (`Ctrl+Left` / `Ctrl+Shift+Left`) across all active cursors.
+    pub fn move_word_left(&mut self, extend: bool) {
+        let step = |anc: &mut Option<usize>, cur: &mut usize, text: &Rope| {
+            if !extend {
+                *anc = None;
+            } else if anc.is_none() {
+                *anc = Some(*cur);
+            }
+            *cur = Self::word_left_pos(text, *cur);
+        };
+        step(&mut self.sel_anchor, &mut self.cursor, &self.text);
+        for (anc, cur) in &mut self.extra_selections {
+            step(anc, cur, &self.text);
+        }
+        self.normalize_cursors();
+    }
+
+    /// Word-jump right (`Ctrl+Right` / `Ctrl+Shift+Right`) across all active cursors.
+    pub fn move_word_right(&mut self, extend: bool) {
+        let step = |anc: &mut Option<usize>, cur: &mut usize, text: &Rope| {
+            if !extend {
+                *anc = None;
+            } else if anc.is_none() {
+                *anc = Some(*cur);
+            }
+            *cur = Self::word_right_pos(text, *cur);
+        };
+        step(&mut self.sel_anchor, &mut self.cursor, &self.text);
+        for (anc, cur) in &mut self.extra_selections {
+            step(anc, cur, &self.text);
+        }
+        self.normalize_cursors();
     }
 
     pub fn line_home(&mut self, extend: bool) {
-        if !extend {
-            self.sel_anchor = None;
-        } else {
-            self.prepare_extend();
+        let step = |anc: &mut Option<usize>, cur: &mut usize, text: &Rope| {
+            if !extend {
+                *anc = None;
+            } else if anc.is_none() {
+                *anc = Some(*cur);
+            }
+            let line = text.char_to_line((*cur).min(text.len_chars()));
+            *cur = text.line_to_char(line);
+        };
+        step(&mut self.sel_anchor, &mut self.cursor, &self.text);
+        for (anc, cur) in &mut self.extra_selections {
+            step(anc, cur, &self.text);
         }
-        let line = self.text.char_to_line(self.cursor);
-        self.cursor = self.text.line_to_char(line);
+        self.normalize_cursors();
     }
 
     pub fn line_end(&mut self, extend: bool) {
-        if !extend {
-            self.sel_anchor = None;
-        } else {
-            self.prepare_extend();
+        let step = |anc: &mut Option<usize>, cur: &mut usize, text: &Rope| {
+            if !extend {
+                *anc = None;
+            } else if anc.is_none() {
+                *anc = Some(*cur);
+            }
+            let line = text.char_to_line((*cur).min(text.len_chars()));
+            *cur = text.line_to_char(line) + Self::line_chars(text, line);
+        };
+        step(&mut self.sel_anchor, &mut self.cursor, &self.text);
+        for (anc, cur) in &mut self.extra_selections {
+            step(anc, cur, &self.text);
         }
-        let line = self.text.char_to_line(self.cursor);
-        self.cursor = self.text.line_to_char(line) + Self::line_chars(&self.text, line);
+        self.normalize_cursors();
     }
 
     /// Place the cursor from a (buffer line, byte offset) pair, e.g. from
@@ -483,6 +946,7 @@ impl EditorState {
         self.text = snapshot;
         self.cursor = self.cursor.min(self.len_chars());
         self.sel_anchor = None;
+        self.extra_selections.clear();
     }
 
     pub fn undo(&mut self) {
@@ -573,6 +1037,7 @@ impl EditorState {
         self.text = rope;
         self.cursor = 0;
         self.sel_anchor = None;
+        self.extra_selections.clear();
         self.undo.clear();
         self.redo.clear();
     }
@@ -642,6 +1107,53 @@ mod tests {
         ed.backspace();
         assert_eq!(ed.text_string(), "a");
         assert_eq!(ed.cursor(), 1);
+    }
+
+    #[test]
+    fn multi_selection_edits_all_matches_in_one_undo_step() {
+        let mut ed = EditorState::new();
+        ed.set_text("foo bar foo baz foo");
+        // Select all three "foo" occurrences (0..3, 8..11, 16..19).
+        ed.set_multi_selections(vec![(0, 3), (8, 11), (16, 19)]);
+        assert_eq!(ed.all_selection_ranges(), vec![(0, 3), (8, 11), (16, 19)]);
+        assert_eq!(ed.selected_text().as_deref(), Some("foo\nfoo\nfoo"));
+
+        // Typing replaces all three simultaneously in one undo step.
+        ed.insert_str("qux");
+        assert_eq!(ed.text_string(), "qux bar qux baz qux");
+        assert_eq!(ed.all_cursor_positions(), vec![3, 11, 19]);
+
+        // Backspace deletes one char from every cursor.
+        ed.backspace();
+        assert_eq!(ed.text_string(), "qu bar qu baz qu");
+
+        // Undo reverts the backspace atomically.
+        ed.undo();
+        assert_eq!(ed.text_string(), "qux bar qux baz qux");
+        ed.undo();
+        assert_eq!(ed.text_string(), "foo bar foo baz foo");
+    }
+
+    #[test]
+    fn ctrl_d_and_vertical_multi_cursors_work() {
+        let mut ed = EditorState::new();
+        ed.set_text("cat\ncat\ncat");
+        assert!(ed.select_next_occurrence());
+        assert_eq!(ed.all_selection_ranges(), vec![(0, 3)]);
+        assert!(ed.select_next_occurrence());
+        assert_eq!(ed.all_selection_ranges(), vec![(0, 3), (4, 7)]);
+        assert!(ed.select_next_occurrence());
+        assert_eq!(ed.all_selection_ranges(), vec![(0, 3), (4, 7), (8, 11)]);
+        ed.insert_str("dog");
+        assert_eq!(ed.text_string(), "dog\ndog\ndog");
+
+        // Vertical cursor stacking with Ctrl+Shift+Down.
+        ed.set_text("alpha\nbeta\ngamma");
+        ed.select_char_range(0, 0);
+        assert!(ed.add_cursor_vertical(1));
+        assert!(ed.add_cursor_vertical(1));
+        ed.insert_str("> ");
+        assert_eq!(ed.text_string(), "> alpha\n> beta\n> gamma");
     }
 
     #[test]

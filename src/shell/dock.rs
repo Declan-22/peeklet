@@ -10,7 +10,8 @@ use gpui::{
 
 use super::actions::OpenFolder;
 use super::panels::{
-    DockSide, ICON_BOOKMARKS, ICON_BOOKMARKS_EMPTY, ICON_FILES, ICON_UNBOOKMARK, PanelKind,
+    DockSide, ICON_BOOKMARKS, ICON_BOOKMARKS_EMPTY, ICON_FILES, ICON_HISTORY, ICON_UNBOOKMARK,
+    PanelKind,
 };
 use super::root::{ProjectEntry, RootView};
 use super::syntax::is_code_path;
@@ -23,6 +24,16 @@ pub const DOCK_HANDLE_WIDTH: f32 = 10.0;
 const TREE_ROW_H: f32 = 26.0;
 const TREE_BASE_X: f32 = 10.0;
 const TREE_STEP_X: f32 = 16.0;
+
+const ICON_HISTORY_ADD: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12.001 4.001v16m8-8h-16" />
+</svg>"#;
+
+const ICON_HISTORY_RENAME: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M9.5 8.5h-2A2.5 2.5 0 0 0 5 11v2a2.5 2.5 0 0 0 2.5 2.5h2m7-7A2.5 2.5 0 0 1 19 11v2a2.5 2.5 0 0 1-2.5 2.5M11 5h.5A1.5 1.5 0 0 1 13 6.5A1.5 1.5 0 0 1 14.5 5h.5m-4 14h.5a1.5 1.5 0 0 0 1.5-1.5a1.5 1.5 0 0 0 1.5 1.5h.5M13 6.5v11" />
+</svg>"#;
 
 const ICON_CHEVRON_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
@@ -151,9 +162,481 @@ impl DockView {
         match self.visible {
             PanelKind::Files => self.render_project(cx),
             PanelKind::Bookmarks => self.render_bookmarks(cx),
+            PanelKind::History => self.render_history(cx),
             PanelKind::Info => self.render_info(cx),
             PanelKind::PdfPages => self.render_pdf_pages(window, cx),
         }
+    }
+
+    fn render_history(&self, cx: &mut App) -> AnyElement {
+        let Some(entity) = self.root.upgrade() else {
+            return div().into_any_element();
+        };
+        let t = *crate::theme::active(cx);
+        let (active_path, supports_history, versions, preview_id, renaming, tooltip_display, tooltip_progress) = {
+            let view = entity.read(cx);
+            (
+                view.active_tab_path().map(str::to_string),
+                view.active_supports_history(),
+                view.active_history_versions(),
+                view.history_preview.as_ref().map(|p| p.version_id),
+                view.history_renaming.clone(),
+                view.toolbar_tooltip_display,
+                view.toolbar_tooltip_progress,
+            )
+        };
+
+        if active_path.is_none() || !supports_history {
+            let (headline, body) = if active_path.is_none() {
+                (
+                    "No file open.",
+                    "Open and save a text, Markdown, Typst, or code file to track versions.",
+                )
+            } else {
+                (
+                    "Binary history coming soon.",
+                    "Version history currently tracks text, Markdown, Typst, SVG, and code files on Ctrl+S.",
+                )
+            };
+            return div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .px(rem(18.))
+                .gap(rem(6.))
+                .child(
+                    svg()
+                        .data(ICON_HISTORY)
+                        .w(rem(32.))
+                        .h(rem(32.))
+                        .mb(rem(4.))
+                        .text_color(rgba(t.text_faint)),
+                )
+                .child(
+                    div()
+                        .text_size(rem(15.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgba(t.text_primary))
+                        .text_center()
+                        .child(headline),
+                )
+                .child(
+                    div()
+                        .text_size(rem(13.))
+                        .line_height(rem(17.))
+                        .text_color(rgba(t.text_muted))
+                        .text_center()
+                        .child(body),
+                )
+                .into_any_element();
+        }
+
+        let weak = self.root.clone();
+        let root_checkpoint = self.root.clone();
+        let root_cp_hover = self.root.clone();
+        let now = chrono::Local::now();
+
+        let add_btn = div()
+            .id("history-save-checkpoint")
+            .size(rem(22.))
+            .rounded(rem(6.))
+            .bg(rgba(t.bg_canvas))
+            .border_1()
+            .border_color(rgba(t.border_subtle))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| {
+                s.bg(rgba(t.bg_hover))
+                    .border_color(rgba(t.border_color))
+            })
+            .on_hover(move |hovered, _, cx| {
+                let _ = root_cp_hover.update(cx, |root, cx| {
+                    if *hovered {
+                        root.set_toolbar_tooltip_hover(Some("history-save-checkpoint"), cx);
+                    } else {
+                        root.clear_toolbar_tooltip_hover("history-save-checkpoint", cx);
+                    }
+                });
+            })
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                let _ = root_checkpoint.update(cx, |root, cx| {
+                    root.dismiss_toolbar_tooltip("history-save-checkpoint", cx);
+                    root.save_named_checkpoint(cx);
+                });
+                cx.stop_propagation();
+            })
+            .child(
+                svg()
+                    .data(ICON_HISTORY_ADD)
+                    .w(rem(13.))
+                    .h(rem(13.))
+                    .text_color(rgba(t.text_secondary)),
+            );
+        let mut add_wrap = div().relative().child(add_btn);
+        if tooltip_display == Some("history-save-checkpoint") && tooltip_progress > 0.005 {
+            add_wrap = add_wrap.child(render_anchored_tooltip(
+                "Name Current Version",
+                None,
+                tooltip_progress,
+                &t,
+            ));
+        }
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px(rem(4.))
+            .pb(rem(4.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(rem(5.))
+                    .child(
+                        svg()
+                            .data(ICON_HISTORY)
+                            .w(rem(13.))
+                            .h(rem(13.))
+                            .flex_shrink_0()
+                            .text_color(rgba(t.text_faint)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(WEIGHT_MEDIUM)
+                            .text_color(rgba(t.text_faint))
+                            .child("Version History"),
+                    ),
+            )
+            .child(add_wrap);
+
+        if versions.is_empty() {
+            return div()
+                .w_full()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .px(rem(6.))
+                .child(header)
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .px(rem(12.))
+                        .gap(rem(6.))
+                        .child(
+                            div()
+                                .text_size(rem(14.))
+                                .font_weight(WEIGHT_MEDIUM)
+                                .text_color(rgba(t.text_primary))
+                                .text_center()
+                                .child("No saved versions yet"),
+                        )
+                        .child(
+                            div()
+                                .text_size(rem(12.))
+                                .line_height(rem(16.))
+                                .text_color(rgba(t.text_muted))
+                                .text_center()
+                                .child("Press Ctrl+S or click + to save your first version."),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let is_dark = crate::theme::mode(cx) == ThemeMode::Dark;
+        let green_fg = if is_dark { 0x86efacff_u32 } else { 0x15803dff_u32 };
+        let red_fg = if is_dark { 0xfca5a5ff_u32 } else { 0xb91c1cff_u32 };
+
+        let mut list = div()
+            .id("history-version-list")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(rem(4.))
+            .px(rem(6.))
+            .pb(rem(12.))
+            .child(header);
+
+        let mut last_group = String::new();
+        for (idx, v) in versions.into_iter().enumerate() {
+            let group = v.date_group(now);
+            if group != last_group {
+                list = list.child(
+                    div()
+                        .px(rem(4.))
+                        .pt(rem(if last_group.is_empty() { 2. } else { 8. }))
+                        .pb(rem(2.))
+                        .text_size(rem(11.))
+                        .font_weight(WEIGHT_MEDIUM)
+                        .text_color(rgba(t.text_faint))
+                        .child(group.clone()),
+                );
+                last_group = group;
+            }
+
+            let is_current = idx == 0;
+            // Current version is active whenever no historical diff preview is open.
+            let is_selected = if is_current {
+                preview_id.is_none()
+            } else {
+                preview_id == Some(v.id)
+            };
+            let is_renaming = renaming.as_ref().is_some_and(|(id, _)| *id == v.id);
+            let vid = v.id;
+            let dt_str = v.full_date_time();
+            let current_lbl = v.label.clone();
+            let weak_sel = weak.clone();
+            let weak_ren = weak.clone();
+
+            // Match Bookmarked Tabs card styling: same rounding, border, active, and hover.
+            let mut card = div()
+                .id(format!("history-ver-{vid}"))
+                .w_full()
+                .pl(rem(10.))
+                .pr(rem(6.))
+                .py(rem(7.))
+                .rounded(rem(8.))
+                .cursor_pointer()
+                .border_1()
+                .border_color(rgba(if is_selected {
+                    t.border_strong
+                } else {
+                    t.border_subtle
+                }))
+                .bg(rgba(if is_selected { t.bg_hover } else { t.bg_canvas }))
+                .when(!is_selected, |d| {
+                    d.hover(|s| {
+                        s.bg(rgba(t.bg_sunken))
+                            .border_color(rgba(t.border_color))
+                    })
+                })
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let _ = weak_sel.update(cx, |root, cx| {
+                        if is_current {
+                            if root.history_preview.is_some() {
+                                root.close_history_preview(cx);
+                            }
+                        } else {
+                            root.select_history_version(vid, cx);
+                        }
+                    });
+                    cx.stop_propagation();
+                })
+                .flex()
+                .flex_col()
+                .gap(rem(3.));
+
+            if is_renaming {
+                let draft = renaming
+                    .as_ref()
+                    .map(|(_, s)| s.clone())
+                    .unwrap_or_default();
+                let weak_ok = weak.clone();
+                let weak_cancel = weak.clone();
+                card = card
+                    .child(
+                        div()
+                            .w_full()
+                            .px(rem(6.))
+                            .py(rem(4.))
+                            .rounded(rem(6.))
+                            .bg(rgba(t.bg_sunken))
+                            .border_1()
+                            .border_color(rgba(t.border_strong))
+                            .text_size(rem(12.))
+                            .text_color(rgba(if draft.is_empty() {
+                                t.text_faint
+                            } else {
+                                t.text_primary
+                            }))
+                            .child(if draft.is_empty() {
+                                "Version name...".to_string()
+                            } else {
+                                format!("{draft}|")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(rem(4.))
+                            .pt(rem(2.))
+                            .child(
+                                div()
+                                    .id(format!("history-ren-cancel-{vid}"))
+                                    .px(rem(6.))
+                                    .py(rem(2.))
+                                    .rounded(rem(5.))
+                                    .text_size(rem(11.))
+                                    .text_color(rgba(t.text_muted))
+                                    .hover(|s| s.bg(rgba(t.bg_sunken)))
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        let _ = weak_cancel.update(cx, |root, cx| {
+                                            root.cancel_history_rename(cx);
+                                        });
+                                        cx.stop_propagation();
+                                    })
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("history-ren-save-{vid}"))
+                                    .px(rem(6.))
+                                    .py(rem(2.))
+                                    .rounded(rem(5.))
+                                    .bg(rgba(t.bg_sunken))
+                                    .border_1()
+                                    .border_color(rgba(t.border_subtle))
+                                    .text_size(rem(11.))
+                                    .font_weight(WEIGHT_MEDIUM)
+                                    .text_color(rgba(t.text_primary))
+                                    .hover(|s| s.border_color(rgba(t.border_color)))
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        let _ = weak_ok.update(cx, |root, cx| {
+                                            root.commit_history_rename(cx);
+                                        });
+                                        cx.stop_propagation();
+                                    })
+                                    .child("Save"),
+                            ),
+                    );
+            } else {
+                let title_text = v.label.clone().unwrap_or_else(|| dt_str.clone());
+                let subtitle = if is_current {
+                    Some("Current version".to_string())
+                } else if v.label.is_some() {
+                    Some(dt_str.clone())
+                } else {
+                    None
+                };
+
+                card = card
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(rem(4.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(rem(12.5))
+                                    .font_weight(WEIGHT_MEDIUM)
+                                    .text_color(rgba(if is_selected {
+                                        t.text_primary
+                                    } else {
+                                        t.text_secondary
+                                    }))
+                                    .child(title_text),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("history-name-btn-{vid}"))
+                                    .size(rem(22.))
+                                    .flex_shrink_0()
+                                    .rounded(rem(5.))
+                                    .bg(rgba(t.bg_canvas))
+                                    .border_1()
+                                    .border_color(rgba(t.border_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| {
+                                        s.bg(rgba(t.bg_hover))
+                                            .border_color(rgba(t.border_color))
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        let lbl = current_lbl.clone();
+                                        let _ = weak_ren.update(cx, |root, cx| {
+                                            root.begin_history_rename(vid, lbl, cx);
+                                        });
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        svg()
+                                            .data(ICON_HISTORY_RENAME)
+                                            .w(rem(15.))
+                                            .h(rem(15.))
+                                            .text_color(rgba(t.text_secondary)),
+                                    ),
+                            ),
+                    )
+                    .when_some(subtitle, |c, sub| {
+                        c.child(
+                            div()
+                                .text_size(rem(11.5))
+                                .text_color(rgba(t.text_muted))
+                                .child(sub),
+                        )
+                    })
+                    .when(!is_current, |c| {
+                        c.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .when(v.lines_added > 0 || v.lines_removed > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(rem(6.))
+                                            .font_family(crate::theme::FONT_MONO)
+                                            .text_size(rem(11.))
+                                            .font_weight(WEIGHT_MEDIUM)
+                                            .when(v.lines_added > 0, |d| {
+                                                d.child(
+                                                    div()
+                                                        .text_color(rgba(green_fg))
+                                                        .child(format!("+{}", v.lines_added)),
+                                                )
+                                            })
+                                            .when(v.lines_removed > 0, |d| {
+                                                d.child(
+                                                    div()
+                                                        .text_color(rgba(red_fg))
+                                                        .child(format!("-{}", v.lines_removed)),
+                                                )
+                                            }),
+                                    )
+                                })
+                                .when(v.lines_added == 0 && v.lines_removed == 0, |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(rem(11.))
+                                            .text_color(rgba(t.text_faint))
+                                            .child("Initial snapshot"),
+                                    )
+                                }),
+                        )
+                    });
+            }
+
+            list = list.child(card);
+        }
+
+        list.into_any_element()
     }
 
     fn render_bookmarks(&self, cx: &mut App) -> AnyElement {
