@@ -15,19 +15,22 @@ pub enum PanelKind {
     /// Metadata for the active file.
     Info,
     PdfPages,
+    /// Non-destructive Camera Raw Light & Color adjustments for image files.
+    CameraRaw,
 }
 
 impl PanelKind {
     /// Every registered panel. The bottom bar and the file-type viewers
     /// both enumerate panels through this list.
     #[allow(dead_code)]
-    pub fn all() -> [PanelKind; 5] {
+    pub fn all() -> [PanelKind; 6] {
         [
             PanelKind::Files,
             PanelKind::Bookmarks,
             PanelKind::History,
             PanelKind::Info,
             PanelKind::PdfPages,
+            PanelKind::CameraRaw,
         ]
     }
 
@@ -39,6 +42,7 @@ impl PanelKind {
             PanelKind::History => "history",
             PanelKind::Info => "info",
             PanelKind::PdfPages => "pdf-pages",
+            PanelKind::CameraRaw => "camera-raw",
         }
     }
 
@@ -49,6 +53,7 @@ impl PanelKind {
             "history" => Some(PanelKind::History),
             "info" => Some(PanelKind::Info),
             "pdf-pages" => Some(PanelKind::PdfPages),
+            "camera-raw" => Some(PanelKind::CameraRaw),
             _ => None,
         }
     }
@@ -69,9 +74,18 @@ impl PanelKind {
             PanelKind::History => ICON_HISTORY,
             PanelKind::Info => ICON_INFO,
             PanelKind::PdfPages => ICON_PDF,
+            PanelKind::CameraRaw => ICON_CAMERA_RAW,
         }
     }
 }
+
+pub const ICON_CAMERA_RAW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
+		<path fill="currentColor" fill-opacity=".4" d="M9 3L11 3C13.2091 3 15 4.7909 15 7C15 9.2091 13.2091 11 11 11L9 11C6.7909 11 5 9.2091 5 7C5 4.7909 6.7909 3 9 3ZM13 13L15 13C17.2091 13 19 14.7909 19 17C19 19.2091 17.2091 21 15 21L13 21C10.7909 21 9 19.2091 9 17C9 14.7909 10.7909 13 13 13Z" stroke="none" />
+		<path d="M6 7C6 5.3431 7.3431 4 9 4L11 4C12.6569 4 14 5.3431 14 7C14 8.6569 12.6569 10 11 10L9 10C7.3431 10 6 8.6569 6 7ZM10 17C10 15.3431 11.3431 14 13 14L15 14C16.6569 14 18 15.3431 18 17C18 18.6569 16.6569 20 15 20L13 20C11.3431 20 10 18.6569 10 17ZM3 7H6M14 7H21M3 17H10M18 17H21" />
+	</g>
+</svg>"#;
 
 pub const ICON_FILES: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
@@ -126,9 +140,26 @@ pub const ICON_BOOKMARKS_EMPTY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/s
 
 pub const ICON_HISTORY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
-	<g fill="none">
-		<path fill="currentColor" d="M6.5 4.15a1.95 1.95 0 0 0-3.91 0v.65a2.6 2.6 0 0 0 2.6 2.6h1.3zm4.75 17.65c0-1.54 0-2.3.27-2.9A3 3 0 0 1 13 17.42c.6-.28 1.37-.28 2.9-.28h3.68a2.33 2.33 0 0 1 0 4.65z" opacity=".2" />
-		<path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M18.44 17.48v-9c0-2.83 0-4.24-.88-5.12s-2.3-.88-5.12-.88H4.66c2.01 0 2.01 1.93 2.01 1.93v14.68a2.43 2.43 0 0 0 2.43 2.43" />
-		<path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M8.96 21.52a2.3 2.3 0 0 0 2.32-2.32v-.73a1 1 0 0 1 .99-1h8.16a1 1 0 0 1 1 1.02v.05a3 3 0 0 1-2.98 2.98h-.6M4.69 2.48a2.1 2.1 0 0 0-2.1 2.1v1.79a1 1 0 0 0 .85.84l.33.01h2.64m2.55 14.3h9M9.94 8.22h5.18m-5.18 4.05h5.18" />
+	<path fill="currentColor" fill-opacity=".25" fill-rule="evenodd" d="M9.29 3.1 L15.14 3.1 A2.62 2.62 0 0 1 17.76 5.72 L17.76 15.24 Q17.76 17.24 15.76 17.24 L13.04 17.24 Q12.52 17.24 12.52 17.76 L12.52 18.28 A2.62 2.62 0 0 1 7.29 18.28 L7.29 5.1 Q7.29 3.1 9.29 3.1 Z" class="secondary" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" class="primary">
+		<path d="M17.76 17.24 L17.76 5.72 A2.62 2.62 0 0 0 15.14 3.1 L4.67 3.1" />
+		<path d="M4.67 3.1 A2.62 2.62 0 0 1 7.29 5.72 L7.29 18.28 A2.62 2.62 0 0 0 9.91 20.9" />
+		<path d="M4.67 3.1 A2.62 2.62 0 0 0 2.05 5.72 L2.05 6.81 Q2.05 7.81 3.05 7.81 L7.29 7.81" />
+		<path d="M9.91 20.9 L19.33 20.9 A2.62 2.62 0 0 0 21.95 18.28 L21.95 17.76 Q21.95 17.24 21.43 17.24 L13.04 17.24 Q12.52 17.24 12.52 17.76 L12.52 18.28 A2.62 2.62 0 0 1 9.91 20.9" />
+		<path d="M10.74 8.34 L 14.3 8.34" />
+		<path d="M10.74 12.52 L 14.3 12.52" />
+	</g>
+</svg>"#;
+
+pub const ICON_HISTORY_EMPTY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="currentColor" fill-opacity=".25" fill-rule="evenodd" d="M9.29 3.1 L15.14 3.1 A2.62 2.62 0 0 1 17.76 5.72 L17.76 15.24 Q17.76 17.24 15.76 17.24 L13.04 17.24 Q12.52 17.24 12.52 17.76 L12.52 18.28 A2.62 2.62 0 0 1 7.29 18.28 L7.29 5.1 Q7.29 3.1 9.29 3.1 Z" class="secondary" />
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.05" class="primary">
+		<path d="M17.76 17.24 L17.76 5.72 A2.62 2.62 0 0 0 15.14 3.1 L4.67 3.1" />
+		<path d="M4.67 3.1 A2.62 2.62 0 0 1 7.29 5.72 L7.29 18.28 A2.62 2.62 0 0 0 9.91 20.9" />
+		<path d="M4.67 3.1 A2.62 2.62 0 0 0 2.05 5.72 L2.05 6.81 Q2.05 7.81 3.05 7.81 L7.29 7.81" />
+		<path d="M9.91 20.9 L19.33 20.9 A2.62 2.62 0 0 0 21.95 18.28 L21.95 17.76 Q21.95 17.24 21.43 17.24 L13.04 17.24 Q12.52 17.24 12.52 17.76 L12.52 18.28 A2.62 2.62 0 0 1 9.91 20.9" />
+		<path d="M10.74 8.34 L 14.3 8.34" />
+		<path d="M10.74 12.52 L 14.3 12.52" />
 	</g>
 </svg>"#;

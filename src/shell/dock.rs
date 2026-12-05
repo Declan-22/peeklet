@@ -9,9 +9,10 @@ use gpui::{
 };
 
 use super::actions::OpenFolder;
+use super::media_io::{ImageAdjustments, RawSliderField};
 use super::panels::{
-    DockSide, ICON_BOOKMARKS, ICON_BOOKMARKS_EMPTY, ICON_FILES, ICON_HISTORY, ICON_UNBOOKMARK,
-    PanelKind,
+    DockSide, ICON_BOOKMARKS, ICON_BOOKMARKS_EMPTY, ICON_CAMERA_RAW, ICON_FILES, ICON_HISTORY,
+    ICON_HISTORY_EMPTY, ICON_UNBOOKMARK, PanelKind,
 };
 use super::root::{ProjectEntry, RootView};
 use super::syntax::is_code_path;
@@ -165,6 +166,7 @@ impl DockView {
             PanelKind::History => self.render_history(cx),
             PanelKind::Info => self.render_info(cx),
             PanelKind::PdfPages => self.render_pdf_pages(window, cx),
+            PanelKind::CameraRaw => self.render_camera_raw(cx),
         }
     }
 
@@ -173,18 +175,60 @@ impl DockView {
             return div().into_any_element();
         };
         let t = *crate::theme::active(cx);
-        let (active_path, supports_history, versions, preview_id, renaming, tooltip_display, tooltip_progress) = {
+        let (
+            active_path,
+            supports_history,
+            versions,
+            cur_fp,
+            cached_stats,
+            preview_id,
+            renaming,
+            tooltip_display,
+            tooltip_progress,
+        ) = {
             let view = entity.read(cx);
+            let path = view.active_tab_path().map(str::to_string);
+            let versions = view.active_history_versions();
+            let cur_fp = view.active_history_fingerprint();
+            let stats: std::collections::HashMap<i64, (usize, usize, usize)> = path
+                .as_deref()
+                .map(|p| {
+                    versions
+                        .iter()
+                        .skip(1)
+                        .filter_map(|v| {
+                            view.cached_history_card_stats(p, cur_fp, v.id)
+                                .map(|s| (v.id, s))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             (
-                view.active_tab_path().map(str::to_string),
+                path,
                 view.active_supports_history(),
-                view.active_history_versions(),
+                versions,
+                cur_fp,
+                stats,
                 view.history_preview.as_ref().map(|p| p.version_id),
                 view.history_renaming.clone(),
                 view.toolbar_tooltip_display,
                 view.toolbar_tooltip_progress,
             )
         };
+        let _ = cur_fp;
+        // Kick off background/cached diff stat computation for any uncached
+        // non-current versions so every card matches the toolbar diff 1-to-1.
+        let missing_ids: Vec<i64> = versions
+            .iter()
+            .skip(1)
+            .filter(|v| !cached_stats.contains_key(&v.id))
+            .map(|v| v.id)
+            .collect();
+        if !missing_ids.is_empty() {
+            let _ = entity.update(cx, |root, cx| {
+                root.ensure_history_card_stats(missing_ids, cx);
+            });
+        }
 
         if active_path.is_none() || !supports_history {
             let (headline, body) = if active_path.is_none() {
@@ -209,7 +253,7 @@ impl DockView {
                 .gap(rem(6.))
                 .child(
                     svg()
-                        .data(ICON_HISTORY)
+                        .data(ICON_HISTORY_EMPTY)
                         .w(rem(32.))
                         .h(rem(32.))
                         .mb(rem(4.))
@@ -235,57 +279,8 @@ impl DockView {
         }
 
         let weak = self.root.clone();
-        let root_checkpoint = self.root.clone();
-        let root_cp_hover = self.root.clone();
         let now = chrono::Local::now();
-
-        let add_btn = div()
-            .id("history-save-checkpoint")
-            .size(rem(22.))
-            .rounded(rem(6.))
-            .bg(rgba(t.bg_canvas))
-            .border_1()
-            .border_color(rgba(t.border_subtle))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(|s| {
-                s.bg(rgba(t.bg_hover))
-                    .border_color(rgba(t.border_color))
-            })
-            .on_hover(move |hovered, _, cx| {
-                let _ = root_cp_hover.update(cx, |root, cx| {
-                    if *hovered {
-                        root.set_toolbar_tooltip_hover(Some("history-save-checkpoint"), cx);
-                    } else {
-                        root.clear_toolbar_tooltip_hover("history-save-checkpoint", cx);
-                    }
-                });
-            })
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                let _ = root_checkpoint.update(cx, |root, cx| {
-                    root.dismiss_toolbar_tooltip("history-save-checkpoint", cx);
-                    root.save_named_checkpoint(cx);
-                });
-                cx.stop_propagation();
-            })
-            .child(
-                svg()
-                    .data(ICON_HISTORY_ADD)
-                    .w(rem(13.))
-                    .h(rem(13.))
-                    .text_color(rgba(t.text_secondary)),
-            );
-        let mut add_wrap = div().relative().child(add_btn);
-        if tooltip_display == Some("history-save-checkpoint") && tooltip_progress > 0.005 {
-            add_wrap = add_wrap.child(render_anchored_tooltip(
-                "Name Current Version",
-                None,
-                tooltip_progress,
-                &t,
-            ));
-        }
+        let _ = (tooltip_display, tooltip_progress);
 
         let header = div()
             .flex()
@@ -311,12 +306,11 @@ impl DockView {
                     .child(
                         div()
                             .text_xs()
-                            .font_weight(WEIGHT_MEDIUM)
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(rgba(t.text_faint))
                             .child("Version History"),
                     ),
-            )
-            .child(add_wrap);
+            );
 
         if versions.is_empty() {
             return div()
@@ -334,23 +328,31 @@ impl DockView {
                         .flex_col()
                         .items_center()
                         .justify_center()
-                        .px(rem(12.))
+                        .px(rem(16.))
                         .gap(rem(6.))
                         .child(
-                            div()
-                                .text_size(rem(14.))
-                                .font_weight(WEIGHT_MEDIUM)
-                                .text_color(rgba(t.text_primary))
-                                .text_center()
-                                .child("No saved versions yet"),
+                            svg()
+                                .data(ICON_HISTORY_EMPTY)
+                                .w(rem(34.))
+                                .h(rem(34.))
+                                .mb(rem(4.))
+                                .text_color(rgba(t.text_faint)),
                         )
                         .child(
                             div()
-                                .text_size(rem(12.))
-                                .line_height(rem(16.))
+                                .text_size(rem(16.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgba(t.text_primary))
+                                .text_center()
+                                .child("No saved versions yet."),
+                        )
+                        .child(
+                            div()
+                                .text_size(rem(14.))
+                                .line_height(rem(18.))
                                 .text_color(rgba(t.text_muted))
                                 .text_center()
-                                .child("Press Ctrl+S or click + to save your first version."),
+                                .child("Press Ctrl+S to save your first version."),
                         ),
                 )
                 .into_any_element();
@@ -358,6 +360,8 @@ impl DockView {
 
         let is_dark = crate::theme::mode(cx) == ThemeMode::Dark;
         let green_fg = if is_dark { 0x86efacff_u32 } else { 0x15803dff_u32 };
+        let yellow_fg = if is_dark { 0xfbbf24ff_u32 } else { 0xb45309ff_u32 };
+        const ICON_PDF_PAGES_MOVED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24"><path d="M0 0h24v24H0z" fill="none"/><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 3v18M6 3l4 4M6 3L2 7m16 14V3m0 18l4-4m-4 4l-4-4"/></svg>"#;
         let red_fg = if is_dark { 0xfca5a5ff_u32 } else { 0xb91c1cff_u32 };
 
         let mut list = div()
@@ -481,7 +485,7 @@ impl DockView {
                                     .id(format!("history-ren-cancel-{vid}"))
                                     .px(rem(6.))
                                     .py(rem(2.))
-                                    .rounded(rem(5.))
+                                    .rounded(rem(6.))
                                     .text_size(rem(11.))
                                     .text_color(rgba(t.text_muted))
                                     .hover(|s| s.bg(rgba(t.bg_sunken)))
@@ -498,7 +502,7 @@ impl DockView {
                                     .id(format!("history-ren-save-{vid}"))
                                     .px(rem(6.))
                                     .py(rem(2.))
-                                    .rounded(rem(5.))
+                                    .rounded(rem(6.))
                                     .bg(rgba(t.bg_sunken))
                                     .border_1()
                                     .border_color(rgba(t.border_subtle))
@@ -553,7 +557,7 @@ impl DockView {
                                     .id(format!("history-name-btn-{vid}"))
                                     .size(rem(22.))
                                     .flex_shrink_0()
-                                    .rounded(rem(5.))
+                                    .rounded(rem(6.))
                                     .bg(rgba(t.bg_canvas))
                                     .border_1()
                                     .border_color(rgba(t.border_subtle))
@@ -589,13 +593,17 @@ impl DockView {
                         )
                     })
                     .when(!is_current, |c| {
+                        let (stat_added, stat_removed, stat_moved) = cached_stats
+                            .get(&v.id)
+                            .copied()
+                            .unwrap_or((v.lines_added, v.lines_removed, v.pages_moved));
                         c.child(
                             div()
                                 .w_full()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .when(v.lines_added > 0 || v.lines_removed > 0, |row| {
+                                .when(stat_added > 0 || stat_removed > 0 || stat_moved > 0, |row| {
                                     row.child(
                                         div()
                                             .flex()
@@ -605,28 +613,46 @@ impl DockView {
                                             .font_family(crate::theme::FONT_MONO)
                                             .text_size(rem(11.))
                                             .font_weight(WEIGHT_MEDIUM)
-                                            .when(v.lines_added > 0, |d| {
+                                            .when(stat_added > 0, |d| {
                                                 d.child(
                                                     div()
                                                         .text_color(rgba(green_fg))
-                                                        .child(format!("+{}", v.lines_added)),
+                                                        .child(format!("+{stat_added}")),
                                                 )
                                             })
-                                            .when(v.lines_removed > 0, |d| {
+                                            .when(stat_removed > 0, |d| {
                                                 d.child(
                                                     div()
                                                         .text_color(rgba(red_fg))
-                                                        .child(format!("-{}", v.lines_removed)),
+                                                        .child(format!("-{stat_removed}")),
+                                                )
+                                            })
+                                            .when(stat_moved > 0, |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(rem(3.))
+                                                        .text_color(rgba(yellow_fg))
+                                                        .child(
+                                                            svg()
+                                                                .data(ICON_PDF_PAGES_MOVED)
+                                                                .w(rem(11.))
+                                                                .h(rem(11.))
+                                                                .text_color(rgba(yellow_fg)),
+                                                        )
+                                                        .child(format!("{stat_moved}")),
                                                 )
                                             }),
                                     )
                                 })
-                                .when(v.lines_added == 0 && v.lines_removed == 0, |row| {
+                                .when(stat_added == 0 && stat_removed == 0 && stat_moved == 0, |row| {
                                     row.child(
                                         div()
                                             .text_size(rem(11.))
                                             .text_color(rgba(t.text_faint))
-                                            .child("Initial snapshot"),
+                                            .child("No changes"),
                                     )
                                 }),
                         )
@@ -904,26 +930,32 @@ impl DockView {
             - super::chrome::BOTTOM_BAR_HEIGHT
             - 16.0)
             .max(120.0);
-        let ((visible_thumbs, active_page, thumb_scroll), reorder, slide_offsets, thumb_bg) = {
+        let ((visible_thumbs, active_page, thumb_scroll), reorder, slide_offsets, thumb_bg, active_path) = {
             let view = entity.read(cx);
             let bg = view
                 .pdf_color_preset
                 .palette(crate::theme::mode(cx))
                 .map(|p| p.bg_rgba())
                 .unwrap_or(0xffffffff);
+            let path = view
+                .tabs
+                .get(view.active_tab)
+                .and_then(|tab| tab.path.clone())
+                .unwrap_or_default();
             (
                 view.pdf_visible_thumbs(view_h),
                 view.pdf_page_reorder.clone(),
                 view.pdf_thumb_slide_offsets.clone(),
                 bg,
+                path,
             )
         };
-        let any_dragging = reorder.is_some();
+        let any_dragging = reorder.as_ref().is_some_and(|d| d.active);
         let root_weak = self.root.clone();
         let root_wheel = self.root.clone();
 
         // Build non-dragged visible thumbnails first, then append the dragged
-        // thumbnail last so it floats cleanly above sliding siblings.
+        // thumbnail / bunched deck last so it floats cleanly above sliding siblings.
         let mut normal_cards: Vec<AnyElement> = Vec::with_capacity(visible_thumbs.len());
         let mut dragged_card: Option<AnyElement> = None;
 
@@ -931,19 +963,108 @@ impl DockView {
             let display_idx = item.display_idx;
             let src_page = item.src_page;
             let is_active = display_idx == active_page;
-            let is_dragging = reorder
-                .as_ref()
-                .is_some_and(|d| d.active && d.src_page == src_page);
-            let is_pressed = reorder
-                .as_ref()
-                .is_some_and(|d| d.src_page == src_page);
+            let is_selected = item.is_selected;
+            let is_deck = item.deck_count > 1;
+            let is_dragging = item.is_dragged;
+            let is_pressed = !any_dragging
+                && reorder
+                    .as_ref()
+                    .is_some_and(|d| d.grab_slot == display_idx || d.dragged_slots.contains(&display_idx));
             let visual_dy = if is_dragging {
                 reorder.as_ref().map(|d| d.offset_y).unwrap_or(0.0)
             } else {
-                slide_offsets.get(&src_page).copied().unwrap_or(0.0)
+                slide_offsets.get(&display_idx).copied().unwrap_or(0.0)
             };
             let top_y = item.y_top - thumb_scroll + visual_dy;
             let root_down = root_weak.clone();
+            let root_rclick = root_weak.clone();
+            let rclick_path = active_path.clone();
+
+            let mut thumb_stack = div()
+                .relative()
+                .w(px(item.thumb_w))
+                .h(px(item.thumb_h));
+
+            // Fanned background cards when dragging a multi-page deck.
+            if is_deck {
+                for (layer_idx, back_img) in item.deck_back_images.iter().enumerate().rev() {
+                    let shift_x = (layer_idx as f32 + 1.0) * 5.0;
+                    let shift_y = (layer_idx as f32 + 1.0) * 4.0;
+                    thumb_stack = thumb_stack.child(
+                        div()
+                            .absolute()
+                            .left(px(shift_x))
+                            .top(px(shift_y))
+                            .w(px(item.thumb_w))
+                            .h(px(item.thumb_h))
+                            .rounded(rem(8.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgba(t.border_color))
+                            .bg(rgba(thumb_bg))
+                            .opacity(if layer_idx == 0 { 0.9 } else { 0.72 })
+                            .shadow(vec![t.shadow_sm()])
+                            .when_some(back_img.clone(), |d, img_handle| {
+                                d.child(
+                                    img(ImageSource::Render(img_handle))
+                                        .size_full()
+                                        .rounded(rem(7.))
+                                        .object_fit(ObjectFit::Fill),
+                                )
+                            }),
+                    );
+                }
+            }
+
+            // Primary front thumbnail card.
+            thumb_stack = thumb_stack.child(
+                div()
+                    .relative()
+                    .w(px(item.thumb_w))
+                    .h(px(item.thumb_h))
+                    .rounded(rem(8.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgba(t.border_color))
+                    .bg(rgba(thumb_bg))
+                    .when_some(item.image, |d, img_handle| {
+                        d.child(
+                            img(ImageSource::Render(img_handle))
+                                .size_full()
+                                .rounded(rem(7.))
+                                .object_fit(ObjectFit::Fill),
+                        )
+                    }),
+            );
+
+            // Count badge pill on the top-right corner of a dragged deck of cards.
+            if is_deck {
+                thumb_stack = thumb_stack.child(
+                    div()
+                        .absolute()
+                        .top(px(-6.))
+                        .right(px(-6.))
+                        .min_w(px(22.))
+                        .h(px(20.))
+                        .px(px(6.))
+                        .rounded(px(999.))
+                        .bg(rgba(t.accent))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgba(0x1c1c19ff))
+                        .shadow(vec![t.shadow_sm()])
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(format!("{}", item.deck_count)),
+                );
+            }
+
+            let label_text = if is_deck {
+                format!("{} pages", item.deck_count)
+            } else {
+                format!("{}", display_idx + 1)
+            };
 
             let card = div()
                 .absolute()
@@ -954,15 +1075,17 @@ impl DockView {
                 .justify_center()
                 .child(
                     div()
-                        .id(format!("pdf-page-thumb-{src_page}"))
+                        .id(format!("pdf-page-thumb-{display_idx}-{src_page}"))
                         .flex_shrink_0()
                         .px(rem(6.))
                         .pt(rem(6.))
                         .pb(rem(4.))
-                        .rounded(rem(8.))
+                        .rounded(rem(10.))
                         .cursor_pointer()
-                        .when(is_active || is_pressed, |d| d.bg(rgba(t.bg_active)))
-                        .when(!is_active && !is_pressed && !any_dragging, |d| {
+                        .when(is_active || is_selected || is_pressed, |d| {
+                            d.bg(rgba(t.bg_active))
+                        })
+                        .when(!is_active && !is_selected && !is_pressed && !any_dragging, |d| {
                             d.hover(|s| s.bg(rgba(t.bg_hover)))
                         })
                         .when(is_dragging, |d| d.shadow(vec![t.shadow_md()]))
@@ -971,42 +1094,39 @@ impl DockView {
                         .items_center()
                         .gap(rem(2.))
                         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                            let shift = ev.modifiers.shift;
+                            let ctrl = ev.modifiers.control || ev.modifiers.platform;
                             let _ = root_down.update(cx, |root, cx| {
                                 root.begin_pdf_page_reorder(
+                                    display_idx,
                                     src_page,
                                     ev.position.y.as_f32(),
+                                    shift,
+                                    ctrl,
                                     cx,
                                 );
                             });
                             cx.stop_propagation();
                         })
-                        .child(
-                            div()
-                                .w(px(item.thumb_w))
-                                .h(px(item.thumb_h))
-                                .rounded(rem(6.))
-                                .overflow_hidden()
-                                .border_1()
-                                .border_color(rgba(t.border_color))
-                                .bg(rgba(thumb_bg))
-                                .when_some(item.image, |d, img_handle| {
-                                    d.child(
-                                        img(ImageSource::Render(img_handle))
-                                            .size_full()
-                                            .rounded(rem(5.))
-                                            .object_fit(ObjectFit::Fill),
-                                    )
-                                }),
-                        )
+                        .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, _, cx| {
+                            let x = ev.position.x.as_f32();
+                            let y = ev.position.y.as_f32();
+                            let path_clone = rclick_path.clone();
+                            let _ = root_rclick.update(cx, |root, cx| {
+                                root.open_pdf_page_context_menu(path_clone, Some(display_idx), x, y, cx);
+                            });
+                            cx.stop_propagation();
+                        })
+                        .child(thumb_stack)
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgba(if is_active || is_dragging {
+                                .text_color(rgba(if is_active || is_selected || is_dragging {
                                     t.text_primary
                                 } else {
                                     t.text_muted
                                 }))
-                                .child(format!("{}", display_idx + 1)),
+                                .child(label_text),
                         ),
                 )
                 .into_any_element();
@@ -1021,6 +1141,9 @@ impl DockView {
             normal_cards.push(card);
         }
 
+        let root_bg_rclick = root_weak.clone();
+        let bg_rclick_path = active_path.clone();
+
         div()
             .id("pdf-pages-viewport")
             .relative()
@@ -1028,6 +1151,17 @@ impl DockView {
             .w_full()
             .min_h(px(0.))
             .overflow_hidden()
+            .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, _, cx| {
+                if !bg_rclick_path.is_empty() {
+                    let x = ev.position.x.as_f32();
+                    let y = ev.position.y.as_f32();
+                    let p = bg_rclick_path.clone();
+                    let _ = root_bg_rclick.update(cx, |root, cx| {
+                        root.open_pdf_page_context_menu(p, None, x, y, cx);
+                    });
+                    cx.stop_propagation();
+                }
+            })
             .on_scroll_wheel(move |ev: &gpui::ScrollWheelEvent, _, cx| {
                 let delta_y = match ev.delta {
                     gpui::ScrollDelta::Lines(l) => l.y * 44.0,
@@ -1039,6 +1173,349 @@ impl DockView {
                 cx.stop_propagation();
             })
             .children(normal_cards)
+            .into_any_element()
+    }
+
+    fn render_camera_raw(&self, cx: &mut App) -> AnyElement {
+        let Some(entity) = self.root.upgrade() else {
+            return div().into_any_element();
+        };
+        let t = *crate::theme::active(cx);
+        let (active_path, adj, slider_bounds, raw_editing) = {
+            let view = entity.read(cx);
+            let path = view.active_tab_path().map(str::to_string);
+            let adj = path
+                .as_deref()
+                .and_then(|p| view.image_adjustments.get(p).copied())
+                .unwrap_or_else(ImageAdjustments::default);
+            (
+                path,
+                adj,
+                view.raw_slider_bounds.clone(),
+                view.raw_slider_editing.clone(),
+            )
+        };
+        let Some(path) = active_path else {
+            return div().into_any_element();
+        };
+        let can_reset = !adj.is_identity();
+        let root_reset = self.root.clone();
+        let path_reset = path.clone();
+
+        let header = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px(rem(10.))
+            .pb(rem(8.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(rem(5.))
+                    .child(
+                        svg()
+                            .data(ICON_CAMERA_RAW)
+                            .w(rem(13.))
+                            .h(rem(13.))
+                            .flex_shrink_0()
+                            .text_color(rgba(t.text_faint)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgba(t.text_faint))
+                            .child("Camera Raw"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("camera-raw-reset")
+                    .h(rem(20.))
+                    .px(rem(7.))
+                    .pb(px(1.))
+                    .rounded(rem(6.))
+                    .bg(rgba(t.bg_elevated))
+                    .border_1()
+                    .border_color(rgba(t.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(rem(11.))
+                    .line_height(gpui::relative(1.0))
+                    .font_weight(WEIGHT_MEDIUM)
+                    .text_color(rgba(if can_reset {
+                        t.text_primary
+                    } else {
+                        t.text_faint
+                    }))
+                    .when(can_reset, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| {
+                                s.bg(rgba(t.bg_hover))
+                                    .border_color(rgba(t.border_color))
+                            })
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let p = path_reset.clone();
+                                let _ = root_reset.update(cx, |root, cx| {
+                                    root.reset_image_adjustments(&p, cx);
+                                });
+                                cx.stop_propagation();
+                            })
+                    })
+                    .when(!can_reset, |d| d.opacity(0.55))
+                    .child("Reset"),
+            );
+
+        let section_header = |title: &'static str| {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(rem(8.))
+                .px(rem(10.))
+                .pt(rem(6.))
+                .pb(rem(4.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::NORMAL)
+                        .text_color(rgba(t.text_faint))
+                        .whitespace_nowrap()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(2.))
+                        .mt(px(2.))
+                        .bg(rgba(t.border_subtle)),
+                )
+        };
+
+        const RAW_SLIDER_HEIGHT: f32 = 22.0;
+        const RAW_TRACK_INSET: f32 = 2.5;
+        const RAW_MIN_FILL_W: f32 = 10.0;
+
+        let render_slider = |field: RawSliderField| {
+            let val = adj.get(field);
+            let frac = ((val + 1.0) * 0.5).clamp(0.0, 1.0); // 0.0..=1.0, 0.5 = center
+            let is_non_zero = val.abs() >= 0.005;
+
+            let measured_w = slider_bounds
+                .borrow()
+                .get(&field)
+                .map(|&(_, w)| w)
+                .filter(|&w| w > 1.0)
+                .unwrap_or(180.0);
+            let max_inner_w = (measured_w - RAW_TRACK_INSET * 2.0).max(0.0);
+            let min_fill = RAW_MIN_FILL_W.min(max_inner_w);
+            let fill_w = (min_fill + frac * (max_inner_w - min_fill)).clamp(0.0, max_inner_w);
+
+            let root_down = self.root.clone();
+            let path_down = path.clone();
+            let root_edit = self.root.clone();
+            let path_edit = path.clone();
+            let bounds_ref = slider_bounds.clone();
+            let group_id = field.id();
+
+            let editing_state = raw_editing.as_ref().and_then(|(ep, ef, draft, sel_all)| {
+                (ep == &path && *ef == field).then(|| (draft.clone(), *sel_all))
+            });
+            let is_editing = editing_state.is_some();
+
+            let track_probe = canvas(
+                move |bounds, _, _| {
+                    bounds_ref
+                        .borrow_mut()
+                        .insert(field, (bounds.origin.x.as_f32(), bounds.size.width.as_f32()));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0();
+
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(rem(3.))
+                .px(rem(8.))
+                .py(rem(3.))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(t.text_primary))
+                                .child(field.label()),
+                        )
+                        .child(
+                            div()
+                                .id(format!("{}-input", field.id()))
+                                .relative()
+                                .h(rem(18.))
+                                .px(rem(5.))
+                                .rounded(rem(5.))
+                                .bg(rgba(if is_editing {
+                                    t.bg_canvas
+                                } else {
+                                    0x00000000
+                                }))
+                                .border_1()
+                                .border_color(rgba(if is_editing {
+                                    t.border_strong
+                                } else {
+                                    0x00000000
+                                }))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_end()
+                                .cursor_text()
+                                .when(!is_editing, |d| {
+                                    d.hover(|s| {
+                                        s.bg(rgba(t.bg_sunken))
+                                            .border_color(rgba(t.border_subtle))
+                                    })
+                                })
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    let p = path_edit.clone();
+                                    let _ = root_edit.update(cx, |root, cx| {
+                                        root.begin_raw_slider_edit(p, field, cx);
+                                    });
+                                    cx.stop_propagation();
+                                })
+                                .font_family(crate::theme::FONT_MONO)
+                                .text_size(rem(11.))
+                                .line_height(gpui::relative(1.0))
+                                .text_color(rgba(if is_editing || is_non_zero {
+                                    t.text_primary
+                                } else {
+                                    t.text_muted
+                                }))
+                                .when_some(editing_state, |d, (draft, sel_all)| {
+                                    let display = if draft.is_empty() {
+                                        " ".to_string()
+                                    } else {
+                                        draft
+                                    };
+                                    d.child(
+                                        div()
+                                            .rounded(px(2.))
+                                            .when(sel_all && display != " ", |span| {
+                                                span.bg(rgba(t.selection))
+                                            })
+                                            .child(display),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .right(rem(3.))
+                                            .top(rem(3.))
+                                            .bottom(rem(3.))
+                                            .w(px(1.))
+                                            .bg(rgba(t.text_primary)),
+                                    )
+                                })
+                                .when(!is_editing, |d| d.child(field.format_value(val))),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(field.id())
+                        .group(group_id)
+                        .relative()
+                        .w_full()
+                        .h(rem(RAW_SLIDER_HEIGHT))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(rgba(t.border_color))
+                        .rounded(rem(6.))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                            let p = path_down.clone();
+                            let x = ev.position.x.as_f32();
+                            let click_count = ev.click_count;
+                            let _ = root_down.update(cx, |root, cx| {
+                                if click_count >= 2 {
+                                    root.set_raw_slider_value(&p, field, 0.0, cx);
+                                } else {
+                                    root.begin_raw_slider_drag(p, field, x, cx);
+                                }
+                            });
+                            cx.stop_propagation();
+                        })
+                        .child(track_probe)
+                        // Full-width slider fill with compact capsule handle padded inside
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(RAW_TRACK_INSET))
+                                .top(px(RAW_TRACK_INSET))
+                                .bottom(px(RAW_TRACK_INSET))
+                                .w(px(fill_w))
+                                .rounded(rem(4.))
+                                .bg(rgba(t.border_color))
+                                .child(
+                                    div()
+                                        .group_hover(group_id, move |style| {
+                                            style.bg(rgba(t.text_secondary))
+                                        })
+                                        .absolute()
+                                        .right(px(3.5))
+                                        .top(px(3.))
+                                        .bottom(px(3.))
+                                        .w(px(2.5))
+                                        .rounded(px(999.))
+                                        .bg(rgba(t.text_muted)),
+                                ),
+                        ),
+                )
+        };
+
+        let root_panel_move = self.root.clone();
+        let root_panel_up = self.root.clone();
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .pb(rem(8.))
+            .on_mouse_move(move |ev: &gpui::MouseMoveEvent, _, cx| {
+                let x = ev.position.x.as_f32();
+                let pressed = ev.pressed_button == Some(MouseButton::Left);
+                let _ = root_panel_move.update(cx, |root, cx| {
+                    if root.raw_slider_drag.is_some() {
+                        root.update_raw_slider_drag(x, pressed, cx);
+                    }
+                });
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                let _ = root_panel_up.update(cx, |root, _| {
+                    root.end_raw_slider_drag();
+                });
+            })
+            .child(header)
+            .child(section_header("Light"))
+            .children(RawSliderField::LIGHT.into_iter().map(&render_slider))
+            .child(div().h(rem(14.)))
+            .child(section_header("Color"))
+            .children(RawSliderField::COLOR.into_iter().map(&render_slider))
             .into_any_element()
     }
 
@@ -1085,12 +1562,15 @@ impl DockView {
         let t = *crate::theme::active(cx);
         let is_dark = crate::theme::mode(cx) == ThemeMode::Dark;
         div()
+            .w_full()
             .flex()
             .flex_col()
-            .overflow_hidden()
+            .flex_shrink_0()
+            .overflow_x_hidden()
             .when_some(root_name, |panel, name| {
                 panel.child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1316,6 +1796,7 @@ fn project_row(
         .relative()
         .w_full()
         .h(rem(TREE_ROW_H))
+        .flex_shrink_0()
         .pl(rem(indent))
         .pr(rem(8.))
         .flex()

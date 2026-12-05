@@ -29,6 +29,7 @@ const KEYFRAME_INTERVAL: usize = 32;
 pub enum PayloadKind {
     TextKeyframe,
     TextDelta,
+    PdfBlob,
 }
 
 impl PayloadKind {
@@ -36,6 +37,7 @@ impl PayloadKind {
         match self {
             PayloadKind::TextKeyframe => "text_keyframe",
             PayloadKind::TextDelta => "text_delta",
+            PayloadKind::PdfBlob => "pdf_blob",
         }
     }
 
@@ -43,6 +45,7 @@ impl PayloadKind {
         match s {
             "text_keyframe" => Some(PayloadKind::TextKeyframe),
             "text_delta" => Some(PayloadKind::TextDelta),
+            "pdf_blob" => Some(PayloadKind::PdfBlob),
             _ => None,
         }
     }
@@ -57,6 +60,7 @@ pub struct VersionSummary {
     pub byte_size: usize,
     pub lines_added: usize,
     pub lines_removed: usize,
+    pub pages_moved: usize,
     pub label: Option<String>,
     pub payload_kind: String,
 }
@@ -133,12 +137,17 @@ impl HistoryStore {
                  byte_size     INTEGER NOT NULL,
                  lines_added   INTEGER NOT NULL DEFAULT 0,
                  lines_removed INTEGER NOT NULL DEFAULT 0,
+                 pages_moved   INTEGER NOT NULL DEFAULT 0,
                  label         TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_versions_file_time
                  ON versions (file_path, created_at DESC, id DESC);",
         )
         .expect("init peeklet history db");
+        let _ = conn.execute(
+            "ALTER TABLE versions ADD COLUMN pages_moved INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Self { conn }
     }
 
@@ -291,7 +300,7 @@ impl HistoryStore {
         let norm_path = normalize_path(file_path);
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT id, file_path, created_at, byte_size, lines_added,
-                    lines_removed, label, payload_kind
+                    lines_removed, pages_moved, label, payload_kind
              FROM versions
              WHERE file_path = ?1
              ORDER BY created_at DESC, id DESC",
@@ -306,8 +315,9 @@ impl HistoryStore {
                 byte_size: row.get::<_, i64>(3)?.max(0) as usize,
                 lines_added: row.get::<_, i64>(4)?.max(0) as usize,
                 lines_removed: row.get::<_, i64>(5)?.max(0) as usize,
-                label: row.get(6)?,
-                payload_kind: row.get(7)?,
+                pages_moved: row.get::<_, i64>(6)?.max(0) as usize,
+                label: row.get(7)?,
+                payload_kind: row.get(8)?,
             })
         });
         match rows {
@@ -357,6 +367,97 @@ impl HistoryStore {
         Some(text)
     }
 
+    /// Record a PDF save (zlib-compressed PDF bytes) into version history.
+    pub fn record_pdf_save(
+        &self,
+        file_path: &str,
+        pdf_bytes: &[u8],
+        label: Option<&str>,
+        pages_added: i64,
+        pages_removed: i64,
+        pages_moved: i64,
+    ) -> Option<VersionSummary> {
+        let now = Local::now().timestamp();
+        self.record_pdf_save_at(
+            file_path,
+            pdf_bytes,
+            label,
+            pages_added,
+            pages_removed,
+            pages_moved,
+            now,
+        )
+    }
+
+    pub fn record_pdf_save_at(
+        &self,
+        file_path: &str,
+        pdf_bytes: &[u8],
+        label: Option<&str>,
+        pages_added: i64,
+        pages_removed: i64,
+        pages_moved: i64,
+        now: i64,
+    ) -> Option<VersionSummary> {
+        let norm_path = normalize_path(file_path);
+        let hash = content_hash(pdf_bytes);
+        let clean_label = label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if let Some(prev) = self.latest_meta(&norm_path) {
+            if prev.content_hash == hash {
+                if let Some(ref lbl) = clean_label {
+                    let _ = self.rename_version(prev.id, Some(lbl));
+                    return self.get_summary(prev.id);
+                }
+                return None;
+            }
+        }
+
+        let payload = compress_bytes(pdf_bytes);
+        self.conn
+            .execute(
+                "INSERT INTO versions
+                 (file_path, created_at, content_hash, payload_kind, parent_id,
+                  payload, byte_size, lines_added, lines_removed, pages_moved, label)
+                 VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10)",
+                rusqlite::params![
+                    norm_path,
+                    now,
+                    hash,
+                    PayloadKind::PdfBlob.as_str(),
+                    payload,
+                    pdf_bytes.len() as i64,
+                    pages_added.max(0),
+                    pages_removed.max(0),
+                    pages_moved.max(0),
+                    clean_label,
+                ],
+            )
+            .ok()?;
+
+        let id = self.conn.last_insert_rowid();
+        self.get_summary(id)
+    }
+
+    /// Reconstruct the raw PDF bytes of a historical `pdf_blob` version.
+    pub fn load_pdf_version(&self, version_id: i64) -> Option<Vec<u8>> {
+        let row: (String, Vec<u8>) = self
+            .conn
+            .query_row(
+                "SELECT payload_kind, payload FROM versions WHERE id = ?1",
+                [version_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        if PayloadKind::from_str(&row.0) != Some(PayloadKind::PdfBlob) {
+            return None;
+        }
+        decompress_bytes(&row.1)
+    }
+
     /// Set or clear a user-chosen name on a version (pinning it).
     pub fn rename_version(&self, version_id: i64, label: Option<&str>) -> bool {
         let clean = label.map(str::trim).filter(|s| !s.is_empty());
@@ -368,11 +469,31 @@ impl HistoryStore {
             .is_ok()
     }
 
+    /// Update stored diff counts for a version (used to repair legacy PDF rows
+    /// created before `pages_moved` was tracked separately).
+    pub fn update_version_stats(
+        &self,
+        version_id: i64,
+        lines_added: i64,
+        lines_removed: i64,
+        pages_moved: i64,
+    ) {
+        let _ = self.conn.execute(
+            "UPDATE versions SET lines_added = ?1, lines_removed = ?2, pages_moved = ?3 WHERE id = ?4",
+            rusqlite::params![
+                lines_added.max(0),
+                lines_removed.max(0),
+                pages_moved.max(0),
+                version_id
+            ],
+        );
+    }
+
     fn get_summary(&self, id: i64) -> Option<VersionSummary> {
         self.conn
             .query_row(
                 "SELECT id, file_path, created_at, byte_size, lines_added,
-                        lines_removed, label, payload_kind
+                        lines_removed, pages_moved, label, payload_kind
                  FROM versions WHERE id = ?1",
                 [id],
                 |row| {
@@ -383,8 +504,9 @@ impl HistoryStore {
                         byte_size: row.get::<_, i64>(3)?.max(0) as usize,
                         lines_added: row.get::<_, i64>(4)?.max(0) as usize,
                         lines_removed: row.get::<_, i64>(5)?.max(0) as usize,
-                        label: row.get(6)?,
-                        payload_kind: row.get(7)?,
+                        pages_moved: row.get::<_, i64>(6)?.max(0) as usize,
+                        label: row.get(7)?,
+                        payload_kind: row.get(8)?,
                     })
                 },
             )
@@ -956,5 +1078,29 @@ mod tests {
                 DiffSegment::Unchanged(" action in a view.".into()),
             ]
         );
+    }
+
+    #[test]
+    fn records_and_restores_pdf_blob_versions() {
+        let store = HistoryStore::open_in_memory();
+        let path = "/tmp/slides.pdf";
+        let v1_bytes = b"%PDF-1.5 version one payload";
+        let v2_bytes = b"%PDF-1.5 version two payload with extra page";
+
+        let s1 = store
+            .record_pdf_save_at(path, v1_bytes, Some("Original"), 0, 0, 0, 1000)
+            .expect("record v1");
+        // Duplicate save without label is skipped.
+        assert!(store.record_pdf_save_at(path, v1_bytes, None, 0, 0, 0, 1005).is_none());
+
+        let s2 = store
+            .record_pdf_save_at(path, v2_bytes, None, 1, 0, 2, 1010)
+            .expect("record v2");
+        assert_eq!(s2.payload_kind, "pdf_blob");
+        assert_eq!(s2.lines_added, 1);
+        assert_eq!(s2.pages_moved, 2);
+        assert_eq!(store.list_versions(path).len(), 2);
+        assert_eq!(store.load_pdf_version(s1.id).as_deref(), Some(v1_bytes.as_slice()));
+        assert_eq!(store.load_pdf_version(s2.id).as_deref(), Some(v2_bytes.as_slice()));
     }
 }

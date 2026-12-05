@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, ClipboardItem, Context, FocusHandle, Font, FontFeatures, FontStyle, FontWeight,
     HighlightStyle, Hsla, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Point, Render,
-    ScrollDelta, ScrollWheelEvent, ShapedLine, StyledText, TextRun, WeakEntity, Window, deferred,
-    div, prelude::*, px, rgba, svg,
+    ScrollDelta, ScrollHandle, ScrollWheelEvent, ShapedLine, StyledText, TextRun, WeakEntity,
+    Window, deferred, div, point, prelude::*, px, rgba, svg,
 };
 
 use super::chrome::{
@@ -34,7 +34,7 @@ use super::media_io::{
     InkRenderCache, PdfColorPreset, PdfDocState, bake_annotated_image, file_name_of,
 };
 use super::media_view::{CropHandle, PdfSelection};
-use super::modals::{modal_button, settings_tab_button, settings_toggle};
+use super::modals::{SettingsModalState, modal_button, render_settings_modal};
 use super::panels::{DockSide, PanelKind};
 use super::search::{
     GS_DIVIDER_H, GS_HEADER_H, GS_LINE_H, GS_PDF_LINE_H, GlobalSearchRow, GlobalSearchState,
@@ -152,11 +152,23 @@ pub(crate) struct TabReorderDrag {
 #[derive(Clone, Debug)]
 pub(crate) struct PdfPageReorderDrag {
     pub path: String,
+    pub grab_slot: usize,
     pub src_page: usize,
+    pub dragged_slots: Vec<usize>,
+    pub dragged_srcs: Vec<usize>,
     pub origin_y: f32,
     pub offset_y: f32,
+    pub insert_idx: usize,
     pub active: bool,
+    pub shift: bool,
+    pub ctrl: bool,
     pub initial_order: Vec<usize>,
+}
+
+#[derive(Clone)]
+pub(super) struct PdfPageClipboard {
+    pub source_bytes: std::sync::Arc<Vec<u8>>,
+    pub src_pages: Vec<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -347,15 +359,39 @@ pub(super) struct EditorWrapCache {
     rows: Vec<(usize, usize, usize)>,
 }
 
-/// Render-ready visible row computed only for rows currently on screen.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) enum PdfPageDiffKind {
+    Unchanged { page_num: usize },
+    Moved { from: usize, to: usize },
+    Added { page_num: usize },
+    Removed { page_num: usize },
+}
+
+pub(super) struct PdfDiffCard {
+    pub kind: PdfPageDiffKind,
+    pub thumb_w: f32,
+    pub thumb_h: f32,
+    pub image: Option<std::sync::Arc<gpui::RenderImage>>,
+}
+
+pub(super) struct PdfHistoryDiff {
+    pub target_bytes: std::sync::Arc<Vec<u8>>,
+    pub cards: Vec<PdfDiffCard>,
+    pub added: usize,
+    pub removed: usize,
+    pub moved: usize,
+    pub loading: bool,
+}
+
 /// Active inline-diff preview when the user selects a saved version in the
-/// Version History sidebar.
+/// Version History sidebar (supports both text/code/Markdown/Typst and PDF).
 pub(super) struct HistoryPreview {
     pub version_id: i64,
     pub file_path: String,
     pub title: String,
     pub target_text: String,
     pub diff: crate::history::InlineDiff,
+    pub pdf_diff: Option<PdfHistoryDiff>,
     pub scroll_offset: f32,
     pub changed_line_indices: Vec<usize>,
     pub current_change_idx: usize,
@@ -493,6 +529,7 @@ pub struct RootView {
     pub(crate) tab_widths: Rc<std::cell::RefCell<HashMap<usize, f32>>>,
     /// Last measured rendered width (px) of `#tab-viewport`, updated during paint.
     pub(crate) tab_viewport_width: Rc<std::cell::Cell<f32>>,
+    pending_startup_tab_center: bool,
     tab_slide_animating: bool,
     pub(crate) hovered_close_tab: Option<usize>,
     pub(crate) hovered_pin_tab: Option<usize>,
@@ -505,6 +542,21 @@ pub struct RootView {
     /// and never overwrites the primary window's persisted tabs or dock layout.
     ephemeral_session: bool,
     pub(super) image_assets: HashMap<String, (Arc<gpui::Image>, u32, u32)>,
+    pub(crate) image_adjustments: HashMap<String, super::media_io::ImageAdjustments>,
+    pub(super) image_proxies: HashMap<String, super::media_io::ImagePreviewProxy>,
+    pub(super) image_proxy_loading: HashSet<String>,
+    pub(super) image_adjusted_previews: HashMap<String, Arc<gpui::RenderImage>>,
+    pub(super) image_evicted_previews: Vec<Arc<gpui::RenderImage>>,
+    /// Coalescing flags so off-thread Camera Raw preview renders never queue up
+    /// or block the UI thread while dragging sliders.
+    pub(super) image_raw_render_in_flight: HashSet<String>,
+    pub(super) image_raw_render_dirty: HashSet<String>,
+    /// Active Camera Raw slider drag: `(image_path, field, track_left_x, track_width)`.
+    pub(crate) raw_slider_drag: Option<(String, super::media_io::RawSliderField, f32, f32)>,
+    /// Active inline numeric edit on a Camera Raw slider: `(path, field, draft, select_all)`.
+    pub(crate) raw_slider_editing: Option<(String, super::media_io::RawSliderField, String, bool)>,
+    /// Last painted `(left_x, width)` of each Camera Raw slider track for accurate dragging.
+    pub(crate) raw_slider_bounds: Rc<std::cell::RefCell<HashMap<super::media_io::RawSliderField, (f32, f32)>>>,
     pub(super) image_loading: HashSet<String>,
     pub(super) image_load_errors: HashSet<String>,
     pub(super) pdf_docs: HashMap<String, PdfDocState>,
@@ -523,12 +575,23 @@ pub struct RootView {
     pub(super) history: crate::history::HistoryStore,
     pub(super) history_preview: Option<HistoryPreview>,
     pub(super) history_renaming: Option<(i64, String)>,
+    /// Cached `(added, removed, moved)` diff stats comparing the current active
+    /// file state against each historical version `(path, cur_fp, version_id)`,
+    /// so Version History sidebar cards mimic the toolbar diff 1-to-1.
+    pub(super) history_card_stats_cache: HashMap<(String, u64, i64), (usize, usize, usize)>,
+    pub(super) history_card_stats_pending: HashSet<(String, u64, i64)>,
     /// Read-only selection in the Markdown Split rendered preview pane: `(anchor_line, current_line, dragging)`.
     pub(crate) md_preview_sel: Option<(usize, usize, bool)>,
     pub(crate) pdf_page_reorder: Option<PdfPageReorderDrag>,
     pub(crate) pdf_thumb_slide_offsets: HashMap<usize, f32>,
     pub(crate) pdf_thumb_heights: Rc<std::cell::RefCell<HashMap<usize, f32>>>,
     pub(super) pdf_thumb_slide_animating: bool,
+    /// Cross-tab clipboard for copied PDF page(s).
+    pub(super) pdf_page_clipboard: Option<PdfPageClipboard>,
+    /// Active PDF page right-click context menu: `(pdf_path, optional_display_slot, window_x, window_y)`.
+    pub(super) pdf_page_context_menu: Option<(String, Option<usize>, f32, f32)>,
+    /// Pop-in animation progress (`0.0..=1.0`) for `pdf_page_context_menu`.
+    pub(super) pdf_page_context_menu_progress: f32,
     /// Active PDF recoloring preset (persisted in SQLite under `pdf.color_preset`).
     pub pdf_color_preset: PdfColorPreset,
     /// Whether the toolbar PDF Colors modal is logically open.
@@ -681,8 +744,15 @@ pub struct RootView {
     // -- hamburger menu state (Parametric behavior) --
     pub menu_open: bool,
     pub settings_open: bool,
+    pub settings_progress: f32,
+    settings_animating: bool,
     pub close_confirm: Option<usize>,
     pub settings_tab: usize,
+    pub settings_shortcut_query: String,
+    pub settings_shortcut_search_focused: bool,
+    pub settings_scroll_handle: ScrollHandle,
+    pub settings_toggle_progress: HashMap<&'static str, f32>,
+    settings_toggle_animating: bool,
     pub wrap_text_files: bool,
     pub wrap_code_files: bool,
     pub line_numbers: bool,
@@ -886,6 +956,7 @@ impl RootView {
             tab_slide_offsets: HashMap::new(),
             tab_widths: Rc::new(std::cell::RefCell::new(HashMap::new())),
             tab_viewport_width: Rc::new(std::cell::Cell::new(0.0)),
+            pending_startup_tab_center: true,
             tab_slide_animating: false,
             hovered_close_tab: None,
             hovered_pin_tab: None,
@@ -894,6 +965,16 @@ impl RootView {
             store,
             ephemeral_session,
             image_assets: HashMap::new(),
+            image_adjustments: HashMap::new(),
+            image_proxies: HashMap::new(),
+            image_proxy_loading: HashSet::new(),
+            image_adjusted_previews: HashMap::new(),
+            image_evicted_previews: Vec::new(),
+            image_raw_render_in_flight: HashSet::new(),
+            image_raw_render_dirty: HashSet::new(),
+            raw_slider_drag: None,
+            raw_slider_editing: None,
+            raw_slider_bounds: Rc::new(std::cell::RefCell::new(HashMap::new())),
             image_loading: HashSet::new(),
             image_load_errors: HashSet::new(),
             pdf_docs: HashMap::new(),
@@ -912,11 +993,16 @@ impl RootView {
             history: crate::history::HistoryStore::open_default(),
             history_preview: None,
             history_renaming: None,
+            history_card_stats_cache: HashMap::new(),
+            history_card_stats_pending: HashSet::new(),
             md_preview_sel: None,
             pdf_page_reorder: None,
             pdf_thumb_slide_offsets: HashMap::new(),
             pdf_thumb_heights: Rc::new(std::cell::RefCell::new(HashMap::new())),
             pdf_thumb_slide_animating: false,
+            pdf_page_clipboard: None,
+            pdf_page_context_menu: None,
+            pdf_page_context_menu_progress: 0.0,
             pdf_color_preset,
             pdf_color_popup_open: false,
             pdf_color_popup_progress: 0.0,
@@ -1004,8 +1090,15 @@ impl RootView {
             mouse_multi_select: false,
             menu_open: false,
             settings_open: false,
+            settings_progress: 0.0,
+            settings_animating: false,
             close_confirm: None,
             settings_tab: 0,
+            settings_shortcut_query: String::new(),
+            settings_shortcut_search_focused: false,
+            settings_scroll_handle: ScrollHandle::new(),
+            settings_toggle_progress: HashMap::new(),
+            settings_toggle_animating: false,
             wrap_text_files,
             wrap_code_files,
             line_numbers,
@@ -1043,6 +1136,7 @@ impl RootView {
         };
         view.dirty_tabs = dirty_restored;
         view.rebuild_project_entries();
+        view.sync_sidebar_for_active_tab();
         // Restore the ink colour and size settings.
         if let Some(v) = view.store.get("ink.pen.color").and_then(|v| v.parse::<u32>().ok()) {
             view.ink_pen_color = v;
@@ -1092,7 +1186,8 @@ impl RootView {
             | PanelKind::Bookmarks
             | PanelKind::History
             | PanelKind::Info
-            | PanelKind::PdfPages => DockSide::Left,
+            | PanelKind::PdfPages
+            | PanelKind::CameraRaw => DockSide::Left,
         }
     }
 
@@ -1180,20 +1275,51 @@ impl RootView {
 
     // ----- tabs -----
 
+    /// Semantic default sidebar panel for the active tab when the user hasn't
+    /// explicitly chosen a panel for this tab yet:
+    /// - PDF -> Pages
+    /// - Markdown / plain text / Typst documents -> Version History
+    /// - Code, images, and other media -> Explorer
+    fn default_sidebar_panel_for_active_tab(&self) -> PanelKind {
+        let Some(path) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.path.as_deref())
+        else {
+            return PanelKind::Files;
+        };
+        match viewer_kind(Some(path)) {
+            ViewerKind::Pdf => PanelKind::PdfPages,
+            ViewerKind::Image => PanelKind::CameraRaw,
+            ViewerKind::Text => {
+                if is_code_path(path) {
+                    PanelKind::Files
+                } else {
+                    PanelKind::History
+                }
+            }
+            _ => PanelKind::Files,
+        }
+    }
+
     fn sync_sidebar_for_active_tab(&mut self) {
         self.history_preview = None;
         self.history_renaming = None;
+        self.raw_slider_editing = None;
         if self.visible_left.is_none() {
             return;
         }
         let is_pdf = self.active_is_pdf();
+        let is_image = self.active_is_image();
         let remembered = self
             .tabs
             .get(self.active_tab)
             .and_then(|tab| self.tab_sidebar_panels.get(&tab.id).copied());
-        let mut target = remembered.unwrap_or(PanelKind::Files);
-        if target == PanelKind::PdfPages && !is_pdf {
-            target = PanelKind::Files;
+        let mut target = remembered.unwrap_or_else(|| self.default_sidebar_panel_for_active_tab());
+        if (target == PanelKind::PdfPages && !is_pdf)
+            || (target == PanelKind::CameraRaw && !is_image)
+        {
+            target = self.default_sidebar_panel_for_active_tab();
         }
         self.visible_left = Some(target);
         self.clear_bookmark_hover();
@@ -1732,6 +1858,72 @@ impl RootView {
 
     fn handle_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let mods = &ev.keystroke.modifiers;
+        // When the Settings modal is open, capture Escape and Shortcuts search input
+        // so keystrokes never leak into the underlying document or viewer.
+        if self.settings_open {
+            let ctrl = (mods.control || mods.platform) && !mods.alt;
+            match ev.keystroke.key.as_str() {
+                "escape" => {
+                    if self.settings_tab == 2 && self.settings_shortcut_search_focused {
+                        if !self.settings_shortcut_query.is_empty() {
+                            self.settings_shortcut_query.clear();
+                        } else {
+                            self.settings_shortcut_search_focused = false;
+                        }
+                        cx.notify();
+                    } else {
+                        self.set_settings_open(false, cx);
+                    }
+                    return;
+                }
+                "f" if ctrl && !mods.shift && self.settings_tab == 2 => {
+                    self.settings_shortcut_search_focused = true;
+                    self.reset_caret_blink();
+                    cx.notify();
+                    return;
+                }
+                _ if self.settings_tab == 2 && self.settings_shortcut_search_focused => {
+                    match ev.keystroke.key.as_str() {
+                        "backspace" => {
+                            if ctrl {
+                                self.settings_shortcut_query.clear();
+                            } else {
+                                self.settings_shortcut_query.pop();
+                            }
+                            self.reset_caret_blink();
+                            cx.notify();
+                        }
+                        "v" if ctrl => {
+                            if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                                let clean = clip.replace(['\r', '\n'], " ");
+                                self.settings_shortcut_query.push_str(&clean);
+                                self.reset_caret_blink();
+                                cx.notify();
+                            }
+                        }
+                        "c" if ctrl => {
+                            if !self.settings_shortcut_query.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    self.settings_shortcut_query.clone(),
+                                ));
+                            }
+                        }
+                        _ if !ctrl && !mods.alt => {
+                            if let Some(ch) = &ev.keystroke.key_char {
+                                if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
+                                    self.settings_shortcut_query.push_str(ch);
+                                    self.reset_caret_blink();
+                                    cx.notify();
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                _ => return,
+            }
+        }
         // Tab cycling (`Ctrl Tab` / `Ctrl Shift Tab` / `Ctrl PageUp` / `Ctrl PageDown`)
         // works across all tab types (images, markdown, code, etc.).
         if (mods.control || mods.platform) && !mods.alt {
@@ -1887,6 +2079,57 @@ impl RootView {
                         return;
                     }
                 }
+            }
+            return;
+        }
+        // When editing a numeric Camera Raw slider input box, capture typing/Enter/Tab/Escape.
+        if self.raw_slider_editing.is_some() {
+            let clean = !mods.control && !mods.platform && !mods.alt;
+            match ev.keystroke.key.as_str() {
+                "escape" => {
+                    self.cancel_raw_slider_edit(cx);
+                }
+                "enter" => {
+                    self.commit_raw_slider_edit(cx);
+                }
+                "tab" if clean => {
+                    self.step_raw_slider_edit(if mods.shift { -1 } else { 1 }, cx);
+                }
+                "backspace" if clean => {
+                    if let Some((_, _, ref mut draft, ref mut select_all)) = self.raw_slider_editing
+                    {
+                        if *select_all {
+                            draft.clear();
+                            *select_all = false;
+                        } else {
+                            draft.pop();
+                        }
+                        cx.notify();
+                    }
+                }
+                _ if clean => {
+                    if let Some(s) = &ev.keystroke.key_char {
+                        let filtered: String = s
+                            .chars()
+                            .filter(|c| c.is_ascii_digit() || *c == '-' || *c == '+' || *c == '.')
+                            .collect();
+                        if !filtered.is_empty() {
+                            if let Some((_, _, ref mut draft, ref mut select_all)) =
+                                self.raw_slider_editing
+                            {
+                                if *select_all {
+                                    draft.clear();
+                                    *select_all = false;
+                                }
+                                if draft.len() + filtered.len() <= 7 {
+                                    draft.push_str(&filtered);
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -2080,6 +2323,8 @@ impl RootView {
                     if self.active_is_pdf() {
                         if let Some(text) = self.pdf_selected_text() {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        } else {
+                            self.copy_selected_pdf_pages(cx);
                         }
                         return;
                     }
@@ -2135,6 +2380,10 @@ impl RootView {
                     return;
                 }
                 "v" => {
+                    if self.active_is_pdf() {
+                        self.paste_pdf_pages(cx);
+                        return;
+                    }
                     if let Some(ed) = self.active_editor_mut() {
                         if let Some(item) = cx.read_from_clipboard() {
                             if let Some(text) = item.text() {
@@ -2903,8 +3152,112 @@ impl RootView {
     }
 
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
-        self.settings_open = !self.settings_open;
+        self.set_settings_open(!self.settings_open, cx);
+    }
+
+    pub fn set_settings_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.settings_open == open {
+            return;
+        }
+        self.settings_open = open;
+        if !open {
+            self.settings_shortcut_search_focused = false;
+        }
+        if self.settings_animating {
+            cx.notify();
+            return;
+        }
+        self.settings_animating = true;
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(10))
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        let target = if root.settings_open { 1.0 } else { 0.0 };
+                        let delta = target - root.settings_progress;
+                        if delta.abs() < 0.01 {
+                            root.settings_progress = target;
+                            root.settings_animating = false;
+                            cx.notify();
+                            return false;
+                        }
+                        root.settings_progress += delta * 0.24;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn reset_settings_scroll(&mut self, cx: &mut Context<Self>) {
+        self.settings_scroll_handle.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    pub fn settings_toggle_visual(&self, kind: &'static str, value: bool) -> f32 {
+        self.settings_toggle_progress
+            .get(kind)
+            .copied()
+            .unwrap_or(if value { 1.0 } else { 0.0 })
+            .clamp(0.0, 1.0)
+    }
+
+    fn animate_settings_toggle(&mut self, kind: &'static str, prev: bool, cx: &mut Context<Self>) {
+        self.settings_toggle_progress
+            .entry(kind)
+            .or_insert(if prev { 1.0 } else { 0.0 });
+        if self.settings_toggle_animating {
+            return;
+        }
+        self.settings_toggle_animating = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(10))
+                    .await;
+                let keep_going = this
+                    .update(cx, |root, cx| {
+                        let targets = [
+                            ("wrap_text", root.wrap_text_files),
+                            ("wrap_code", root.wrap_code_files),
+                            ("line_numbers", root.line_numbers),
+                            ("syntax_highlighting", root.syntax_highlighting),
+                            ("windows_open_with", root.windows_open_with),
+                        ];
+                        let mut any_active = false;
+                        for (k, val) in targets {
+                            if let Some(cur) = root.settings_toggle_progress.get_mut(k) {
+                                let target = if val { 1.0 } else { 0.0 };
+                                let delta = target - *cur;
+                                if delta.abs() < 0.01 {
+                                    *cur = target;
+                                } else {
+                                    *cur += delta * 0.28;
+                                    any_active = true;
+                                }
+                            }
+                        }
+                        if !any_active {
+                            root.settings_toggle_animating = false;
+                        }
+                        cx.notify();
+                        any_active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn font_family_for_path(&self, path: Option<&str>) -> &'static str {
@@ -3941,32 +4294,42 @@ impl RootView {
     }
 
     pub fn set_wrap_text_files(&mut self, value: bool, cx: &mut Context<Self>) {
+        let prev = self.wrap_text_files;
         self.wrap_text_files = value;
         self.store.set("editor.wrap_text_files", if value { "true" } else { "false" });
+        self.animate_settings_toggle("wrap_text", prev, cx);
         cx.notify();
     }
 
     pub fn set_wrap_code_files(&mut self, value: bool, cx: &mut Context<Self>) {
+        let prev = self.wrap_code_files;
         self.wrap_code_files = value;
         self.store.set("editor.wrap_code_files", if value { "true" } else { "false" });
+        self.animate_settings_toggle("wrap_code", prev, cx);
         cx.notify();
     }
 
     pub fn set_line_numbers(&mut self, value: bool, cx: &mut Context<Self>) {
+        let prev = self.line_numbers;
         self.line_numbers = value;
         self.store.set("editor.line_numbers", if value { "true" } else { "false" });
+        self.animate_settings_toggle("line_numbers", prev, cx);
         cx.notify();
     }
 
     pub fn set_syntax_highlighting(&mut self, value: bool, cx: &mut Context<Self>) {
+        let prev = self.syntax_highlighting;
         self.syntax_highlighting = value;
         self.store.set("editor.syntax_highlighting", if value { "true" } else { "false" });
+        self.animate_settings_toggle("syntax_highlighting", prev, cx);
         cx.notify();
     }
 
     pub fn set_windows_open_with(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let prev = self.windows_open_with;
         self.windows_open_with = enabled;
         self.store.set("windows.open_with", if enabled { "enabled" } else { "disabled" });
+        self.animate_settings_toggle("windows_open_with", prev, cx);
         let result = if enabled {
             crate::win_register::register_windows_open_with()
         } else {
@@ -4229,6 +4592,38 @@ impl RootView {
         }
     }
 
+    /// On startup, if the active tab sits past the horizontal midpoint of the
+    /// visible tab bar, scroll so the active tab is centered in the visible
+    /// strip (clamped to `[0, max_scroll]`). Otherwise stay at `0.0`.
+    pub fn center_active_tab_if_past_middle(&mut self, viewport_w: f32) {
+        if self.tabs.is_empty() || viewport_w <= 1.0 {
+            self.tab_scroll_offset = 0.0;
+            return;
+        }
+        let idx = self.active_tab.min(self.tabs.len() - 1);
+        let map = self.tab_widths.borrow();
+        let left: f32 = 8.0
+            + self
+                .tabs
+                .iter()
+                .take(idx)
+                .map(|t| map.get(&t.id).copied().unwrap_or(TAB_FALLBACK_WIDTH))
+                .sum::<f32>();
+        let w = self
+            .tabs
+            .get(idx)
+            .and_then(|t| map.get(&t.id).copied())
+            .unwrap_or(TAB_FALLBACK_WIDTH);
+        drop(map);
+        let tab_center = left + w * 0.5;
+        let max = self.max_tab_scroll(viewport_w);
+        if tab_center > viewport_w * 0.5 && max > 0.0 {
+            self.tab_scroll_offset = (tab_center - viewport_w * 0.5).clamp(0.0, max);
+        } else {
+            self.tab_scroll_offset = 0.0;
+        }
+    }
+
     pub fn cycle_tab(&mut self, dir: isize, window: &mut Window, cx: &mut Context<Self>) {
         let n = self.tabs.len();
         if n <= 1 {
@@ -4438,8 +4833,11 @@ impl RootView {
                         .tabs
                         .get(self.active_tab)
                         .and_then(|t| self.tab_sidebar_panels.get(&t.id).copied())
-                        .filter(|&p| p != PanelKind::PdfPages || self.active_is_pdf())
-                        .unwrap_or(kind);
+                        .filter(|&p| {
+                            (p != PanelKind::PdfPages || self.active_is_pdf())
+                                && (p != PanelKind::CameraRaw || self.active_is_image())
+                        })
+                        .unwrap_or_else(|| self.default_sidebar_panel_for_active_tab());
                     self.visible_left = Some(target);
                     let idx = Self::sidebar_panel_index(Some(target));
                     self.sidebar_toggle_pos = idx;
@@ -4463,7 +4861,7 @@ impl RootView {
         match kind {
             Some(PanelKind::Bookmarks) => 1.0,
             Some(PanelKind::History) => 2.0,
-            Some(PanelKind::PdfPages) => 3.0,
+            Some(PanelKind::PdfPages) | Some(PanelKind::CameraRaw) => 3.0,
             _ => 0.0,
         }
     }
@@ -5242,14 +5640,12 @@ impl RootView {
         }
     }
 
-    /// Whether the active tab supports local version history (text/Markdown/Typst/code/SVG).
-    /// Binary file types (PDF, images, audio/video) are skipped for now, while the
-    /// `history.db` schema remains ready for binary payload kinds in the future.
+    /// Whether the active tab supports local version history (text/Markdown/Typst/code/SVG + PDF).
     pub(super) fn active_supports_history(&self) -> bool {
         self.tabs
             .get(self.active_tab)
             .and_then(|t| t.path.as_deref())
-            .is_some_and(|p| viewer_kind(Some(p)) == ViewerKind::Text)
+            .is_some_and(|p| matches!(viewer_kind(Some(p)), ViewerKind::Text | ViewerKind::Pdf))
     }
 
     pub(super) fn active_history_versions(&self) -> Vec<crate::history::VersionSummary> {
@@ -5260,10 +5656,155 @@ impl RootView {
         else {
             return Vec::new();
         };
-        if viewer_kind(Some(path)) != ViewerKind::Text {
+        if !matches!(viewer_kind(Some(path)), ViewerKind::Text | ViewerKind::Pdf) {
             return Vec::new();
         }
         self.history.list_versions(path)
+    }
+
+    /// Fast fingerprint of the active tab's current in-memory content (text or
+    /// PDF bytes + page order) used to key `history_card_stats_cache`.
+    pub(super) fn active_history_fingerprint(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return 0;
+        };
+        let Some(path) = tab.path.as_deref() else {
+            return 0;
+        };
+        if viewer_kind(Some(path)) == ViewerKind::Pdf {
+            if let Some(doc) = self.pdf_docs.get(path) {
+                let mut h = DefaultHasher::new();
+                doc.bytes.len().hash(&mut h);
+                (doc.bytes.as_ptr() as usize).hash(&mut h);
+                doc.page_order.hash(&mut h);
+                return h.finish();
+            }
+            return 0;
+        }
+        self.editors
+            .get(&tab.id)
+            .map(|e| {
+                let mut h = DefaultHasher::new();
+                e.content_fingerprint().hash(&mut h);
+                h.finish()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Return cached `(added, removed, moved)` comparing Current vs `version_id`
+    /// (1-to-1 with the toolbar diff).
+    pub(super) fn cached_history_card_stats(
+        &self,
+        path: &str,
+        cur_fp: u64,
+        version_id: i64,
+    ) -> Option<(usize, usize, usize)> {
+        self.history_card_stats_cache
+            .get(&(path.to_string(), cur_fp, version_id))
+            .copied()
+    }
+
+    /// Populate `history_card_stats_cache` for any uncached non-current
+    /// versions of the active file (synchronously for text, off-thread for PDF).
+    pub(super) fn ensure_history_card_stats(
+        &mut self,
+        version_ids: Vec<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((tab_id, path)) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.path.clone().map(|p| (t.id, p)))
+        else {
+            return;
+        };
+        let cur_fp = self.active_history_fingerprint();
+        let missing: Vec<i64> = version_ids
+            .into_iter()
+            .filter(|&vid| {
+                let key = (path.clone(), cur_fp, vid);
+                !self.history_card_stats_cache.contains_key(&key)
+                    && !self.history_card_stats_pending.contains(&key)
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+
+        if viewer_kind(Some(&path)) == ViewerKind::Pdf {
+            let Some((cur_bytes, cur_order)) = self
+                .pdf_docs
+                .get(&path)
+                .map(|d| (d.bytes.clone(), d.page_order.clone()))
+            else {
+                return;
+            };
+            let mut work: Vec<(i64, Vec<u8>)> = Vec::new();
+            for vid in missing {
+                if let Some(target_bytes) = self.history.load_pdf_version(vid) {
+                    self.history_card_stats_pending
+                        .insert((path.clone(), cur_fp, vid));
+                    work.push((vid, target_bytes));
+                }
+            }
+            if work.is_empty() {
+                return;
+            }
+            let path_bg = path.clone();
+            cx.spawn(async move |this, cx| {
+                let results: Vec<(i64, (usize, usize, usize))> = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let cur_normalized =
+                            super::media_io::save_reordered_pdf_bytes(&cur_bytes, &cur_order)
+                                .unwrap_or_else(|_| (*cur_bytes).clone());
+                        work.into_iter()
+                            .map(|(vid, target_bytes)| {
+                                let (a, r, m) = super::media_io::pdf_page_diff_counts(
+                                    &cur_normalized,
+                                    &target_bytes,
+                                );
+                                (vid, (a.max(0) as usize, r.max(0) as usize, m.max(0) as usize))
+                            })
+                            .collect()
+                    })
+                    .await;
+                let _ = this.update(cx, |root, cx| {
+                    for (vid, stats) in results {
+                        let key = (path_bg.clone(), cur_fp, vid);
+                        root.history_card_stats_pending.remove(&key);
+                        root.history_card_stats_cache.insert(key, stats);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        // Text/Markdown/Typst/code: compute inline diff counts immediately.
+        let current_text = self
+            .editors
+            .get(&tab_id)
+            .map(|e| e.text_string())
+            .unwrap_or_default();
+        let mut updated = false;
+        for vid in missing {
+            if let Some(target_text) = self.history.load_text_version(vid) {
+                let diff = crate::history::compute_inline_diff(&current_text, &target_text);
+                self.history_card_stats_cache.insert(
+                    (path.clone(), cur_fp, vid),
+                    (diff.lines_added, diff.lines_removed, 0),
+                );
+                updated = true;
+            }
+        }
+        if updated {
+            cx.notify();
+        }
     }
 
     pub(super) fn select_history_version(&mut self, version_id: i64, cx: &mut Context<Self>) {
@@ -5283,15 +5824,6 @@ impl RootView {
         else {
             return;
         };
-        let Some(target_text) = self.history.load_text_version(version_id) else {
-            return;
-        };
-        let current_text = self
-            .editors
-            .get(&tab_id)
-            .map(|e| e.text_string())
-            .unwrap_or_default();
-        let diff = crate::history::compute_inline_diff(&current_text, &target_text);
         let title = self
             .history
             .list_versions(&path)
@@ -5303,6 +5835,209 @@ impl RootView {
                     .unwrap_or_else(|| format!("{} · {}", v.date_group(chrono::Local::now()), v.time_label()))
             })
             .unwrap_or_else(|| "Saved version".to_string());
+
+        // PDF version history: build visual page-level diff grid.
+        if viewer_kind(Some(&path)) == ViewerKind::Pdf {
+            let Some(target_bytes_vec) = self.history.load_pdf_version(version_id) else {
+                return;
+            };
+            let target_bytes = std::sync::Arc::new(target_bytes_vec);
+            let Some((cur_bytes, cur_order, cur_sizes)) = self
+                .pdf_docs
+                .get(&path)
+                .map(|d| (d.bytes.clone(), d.page_order.clone(), d.page_sizes.clone()))
+            else {
+                return;
+            };
+            let palette = self.pdf_color_preset.palette(crate::theme::mode(cx));
+
+            self.history_preview = Some(HistoryPreview {
+                version_id,
+                file_path: path.clone(),
+                title,
+                target_text: String::new(),
+                diff: crate::history::InlineDiff {
+                    lines: Vec::new(),
+                    lines_added: 0,
+                    lines_removed: 0,
+                    has_changes: false,
+                },
+                pdf_diff: Some(PdfHistoryDiff {
+                    target_bytes: target_bytes.clone(),
+                    cards: Vec::new(),
+                    added: 0,
+                    removed: 0,
+                    moved: 0,
+                    loading: true,
+                }),
+                scroll_offset: 0.0,
+                changed_line_indices: Vec::new(),
+                current_change_idx: 0,
+            });
+            cx.notify();
+
+            cx.spawn(async move |this, cx| {
+                let computed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let cur_raw_fps = super::media_io::pdf_page_fingerprints(&cur_bytes);
+                        let cur_fps: Vec<u64> = cur_order
+                            .iter()
+                            .enumerate()
+                            .map(|(slot, &src)| {
+                                cur_raw_fps.get(src).copied().unwrap_or(slot as u64)
+                            })
+                            .collect();
+                        let target_fps = super::media_io::pdf_page_fingerprints(&target_bytes);
+                        let target_summary =
+                            super::media_io::load_pdf_summary_from_bytes(target_bytes.clone());
+                        let target_sizes: Vec<(f32, f32)> = target_summary
+                            .as_ref()
+                            .map(|s| s.page_sizes.clone())
+                            .unwrap_or_else(|| vec![(612.0, 792.0); target_fps.len()]);
+
+                        let mut used_cur = vec![false; cur_fps.len()];
+                        let mut target_kinds: Vec<Option<PdfPageDiffKind>> =
+                            vec![None; target_fps.len()];
+                        let mut added = 0usize;
+                        let mut moved = 0usize;
+
+                        // Pass 1: exact-position matches.
+                        for (i, &tfp) in target_fps.iter().enumerate() {
+                            if cur_fps.get(i) == Some(&tfp) {
+                                used_cur[i] = true;
+                                target_kinds[i] = Some(PdfPageDiffKind::Unchanged {
+                                    page_num: i + 1,
+                                });
+                            }
+                        }
+                        // Pass 2: moved or added pages.
+                        for (t_idx, &tfp) in target_fps.iter().enumerate() {
+                            if target_kinds[t_idx].is_some() {
+                                continue;
+                            }
+                            if let Some(c_idx) = (0..cur_fps.len())
+                                .find(|&c| !used_cur[c] && cur_fps[c] == tfp)
+                            {
+                                used_cur[c_idx] = true;
+                                moved += 1;
+                                target_kinds[t_idx] = Some(PdfPageDiffKind::Moved {
+                                    from: c_idx + 1,
+                                    to: t_idx + 1,
+                                });
+                            } else {
+                                added += 1;
+                                target_kinds[t_idx] = Some(PdfPageDiffKind::Added {
+                                    page_num: t_idx + 1,
+                                });
+                            }
+                        }
+
+                        let target_pdf =
+                            hayro::hayro_syntax::Pdf::new(target_bytes.clone()).ok();
+                        let target_cache = hayro::RenderCache::new();
+                        let mut cards: Vec<PdfDiffCard> =
+                            Vec::with_capacity(target_fps.len() + cur_fps.len());
+                        for (t_idx, kind_opt) in target_kinds.into_iter().enumerate() {
+                            let kind = kind_opt.unwrap_or(PdfPageDiffKind::Unchanged {
+                                page_num: t_idx + 1,
+                            });
+                            let (pt_w, pt_h) = target_sizes
+                                .get(t_idx)
+                                .copied()
+                                .unwrap_or((612.0, 792.0));
+                            let (thumb_w, thumb_h, _) =
+                                super::media_view::pdf_thumb_card_dims(pt_w, pt_h);
+                            let image = target_pdf
+                                .as_ref()
+                                .and_then(|pdf| {
+                                    super::media_io::render_pdf_thumbnail(
+                                        pdf,
+                                        &target_cache,
+                                        t_idx,
+                                        palette,
+                                    )
+                                })
+                                .map(|r| r.image);
+                            cards.push(PdfDiffCard {
+                                kind,
+                                thumb_w,
+                                thumb_h,
+                                image,
+                            });
+                        }
+
+                        // Pass 3: removed pages (present in current, absent in target).
+                        let cur_pdf = hayro::hayro_syntax::Pdf::new(cur_bytes.clone()).ok();
+                        let cur_cache = hayro::RenderCache::new();
+                        let mut removed = 0usize;
+                        for (c_idx, &was_used) in used_cur.iter().enumerate() {
+                            if !was_used {
+                                removed += 1;
+                                let src_idx = cur_order[c_idx];
+                                let (pt_w, pt_h) = cur_sizes
+                                    .get(src_idx)
+                                    .copied()
+                                    .unwrap_or((612.0, 792.0));
+                                let (thumb_w, thumb_h, _) =
+                                    super::media_view::pdf_thumb_card_dims(pt_w, pt_h);
+                                let image = cur_pdf
+                                    .as_ref()
+                                    .and_then(|pdf| {
+                                        super::media_io::render_pdf_thumbnail(
+                                            pdf,
+                                            &cur_cache,
+                                            src_idx,
+                                            palette,
+                                        )
+                                    })
+                                    .map(|r| r.image);
+                                cards.push(PdfDiffCard {
+                                    kind: PdfPageDiffKind::Removed {
+                                        page_num: c_idx + 1,
+                                    },
+                                    thumb_w,
+                                    thumb_h,
+                                    image,
+                                });
+                            }
+                        }
+                        (cards, added, removed, moved)
+                    })
+                    .await;
+
+                let (cards, added, removed, moved) = computed;
+                let _ = this.update(cx, |root, cx| {
+                    if let Some(prev) = root.history_preview.as_mut() {
+                        if prev.version_id == version_id {
+                            prev.diff.lines_added = added;
+                            prev.diff.lines_removed = removed;
+                            prev.diff.has_changes = (added + removed + moved) > 0;
+                            if let Some(pdf_diff) = prev.pdf_diff.as_mut() {
+                                pdf_diff.cards = cards;
+                                pdf_diff.added = added;
+                                pdf_diff.removed = removed;
+                                pdf_diff.moved = moved;
+                                pdf_diff.loading = false;
+                            }
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let Some(target_text) = self.history.load_text_version(version_id) else {
+            return;
+        };
+        let current_text = self
+            .editors
+            .get(&tab_id)
+            .map(|e| e.text_string())
+            .unwrap_or_default();
+        let diff = crate::history::compute_inline_diff(&current_text, &target_text);
         // Group nearby changed lines (within 3 lines of each other) into edit
         // hunks so Up/Down jumps cleanly between clumps of edits instead of
         // nudging 1 line at a time.
@@ -5334,6 +6069,7 @@ impl RootView {
             title,
             target_text,
             diff,
+            pdf_diff: None,
             scroll_offset: initial_scroll,
             changed_line_indices,
             current_change_idx: 0,
@@ -5344,7 +6080,12 @@ impl RootView {
     pub(super) fn scroll_history_diff(&mut self, dy: f32, view_h: f32, cx: &mut Context<Self>) {
         let line_h = PREVIEW_LINE_HEIGHT * self.ui_scale;
         if let Some(prev) = self.history_preview.as_mut() {
-            let total_h = prev.diff.lines.len() as f32 * line_h + PREVIEW_TOP_PAD * 2.0 * self.ui_scale;
+            let total_h = if let Some(ref pdf_diff) = prev.pdf_diff {
+                let rows = pdf_diff.cards.len().div_ceil(3).max(1);
+                rows as f32 * 270.0 + 120.0
+            } else {
+                prev.diff.lines.len() as f32 * line_h + PREVIEW_TOP_PAD * 2.0 * self.ui_scale
+            };
             let max_scroll = (total_h - view_h).max(0.0);
             prev.scroll_offset = (prev.scroll_offset - dy).clamp(0.0, max_scroll);
             cx.notify();
@@ -5383,6 +6124,74 @@ impl RootView {
         let Some(tab_id) = self.tabs.get(self.active_tab).map(|t| t.id) else {
             return;
         };
+
+        // PDF restore: save current PDF into history first, write restored bytes
+        // to disk, and hot-reload PdfDocState in memory.
+        if let Some(pdf_diff) = preview.pdf_diff {
+            if let Some(doc) = self.pdf_docs.get(&preview.file_path) {
+                if let Ok(cur_bytes) =
+                    super::media_io::save_reordered_pdf_bytes(&doc.bytes, &doc.page_order)
+                {
+                    if cur_bytes.as_slice() != pdf_diff.target_bytes.as_slice() {
+                        self.history
+                            .record_pdf_save(&preview.file_path, &cur_bytes, None, 0, 0, 0);
+                    }
+                }
+            }
+            if std::fs::write(&preview.file_path, pdf_diff.target_bytes.as_slice()).is_ok() {
+                let restore_label = format!("Restored: {}", preview.title);
+                self.history.record_pdf_save(
+                    &preview.file_path,
+                    pdf_diff.target_bytes.as_slice(),
+                    Some(&restore_label),
+                    pdf_diff.added as i64,
+                    pdf_diff.removed as i64,
+                    pdf_diff.moved as i64,
+                );
+                if let Some(summary) =
+                    super::media_io::load_pdf_summary_from_bytes(pdf_diff.target_bytes.clone())
+                {
+                    let page_count = summary.page_sizes.len();
+                    let identity: Vec<usize> = (0..page_count).collect();
+                    if let Some(doc) = self.pdf_docs.get_mut(&preview.file_path) {
+                        for (_, p) in doc.pages.drain() {
+                            doc.evicted_images.push(p.image);
+                        }
+                        for thumb in doc.thumbnails.drain(..) {
+                            if let Some(t) = thumb {
+                                doc.evicted_images.push(t.image);
+                            }
+                        }
+                        doc.meta = summary.meta;
+                        doc.bytes = summary.bytes;
+                        doc.page_sizes = summary.page_sizes;
+                        doc.page_texts = summary.page_texts;
+                        doc.pending_pages.clear();
+                        doc.thumbnails = vec![None; page_count];
+                        doc.thumbs_loading = false;
+                        doc.page_order = identity.clone();
+                        doc.saved_page_order = identity;
+                        doc.order_undo.clear();
+                        doc.order_redo.clear();
+                        doc.active_page = 0;
+                        doc.selected_pages.clear();
+                        if page_count > 0 {
+                            doc.selected_pages.insert(0);
+                        }
+                        doc.selection_anchor = (page_count > 0).then_some(0);
+                        doc.saved_bytes_dirty = false;
+                    }
+                }
+                self.dirty_tabs.remove(&tab_id);
+                self.store.set(&format!("pdf_order:{}", preview.file_path), "");
+                self.store.set(&format!("dirty:{}", preview.file_path), "0");
+            }
+            self.pdf_selection = None;
+            self.set_status_message(format!("Restored {}", preview.title));
+            cx.notify();
+            return;
+        }
+
         if let Some(ed) = self.editors.get(&tab_id) {
             let current = ed.text_string();
             if current != preview.target_text {
@@ -5454,6 +6263,33 @@ impl RootView {
         else {
             return;
         };
+        if viewer_kind(Some(&path)) == ViewerKind::Pdf {
+            let Some((bytes, order)) = self
+                .pdf_docs
+                .get(&path)
+                .map(|d| (d.bytes.clone(), d.page_order.clone()))
+            else {
+                return;
+            };
+            let Ok(reordered) = super::media_io::save_reordered_pdf_bytes(&bytes, &order) else {
+                return;
+            };
+            let _ = std::fs::write(&path, &reordered);
+            if let Some(doc) = self.pdf_docs.get_mut(&path) {
+                doc.saved_page_order = order;
+                doc.saved_bytes_dirty = false;
+            }
+            self.dirty_tabs.remove(&tab_id);
+            let summary = self
+                .history
+                .record_pdf_save(&path, &reordered, Some("Checkpoint"), 0, 0, 0)
+                .or_else(|| self.history.list_versions(&path).into_iter().next());
+            if let Some(v) = summary {
+                self.history_renaming = Some((v.id, String::new()));
+            }
+            cx.notify();
+            return;
+        }
         if viewer_kind(Some(&path)) != ViewerKind::Text {
             return;
         }
@@ -5498,13 +6334,19 @@ impl RootView {
     /// The work runs on a background thread: decoding and re-encoding a large
     /// photo takes a while and the window has to stay usable meanwhile.
     fn save_annotated_image(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(strokes) = self.image_strokes.get(path) else {
-            return;
-        };
-        if strokes.is_empty() {
+        let strokes = self
+            .image_strokes
+            .get(path)
+            .map(|s| (**s).clone())
+            .unwrap_or_default();
+        let adj = self
+            .image_adjustments
+            .get(path)
+            .copied()
+            .unwrap_or_default();
+        if strokes.is_empty() && adj.is_identity() {
             return;
         }
-        let strokes = (**strokes).clone();
         let path = path.to_string();
         let name = file_name_of(&path);
         self.set_status_message(format!("Saving {name}..."));
@@ -5512,17 +6354,25 @@ impl RootView {
             let job_path = path.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { bake_annotated_image(&job_path, &strokes) })
+                .spawn(async move {
+                    if !adj.is_identity() {
+                        super::media_io::bake_adjusted_image(&job_path, &adj, &strokes)
+                    } else {
+                        bake_annotated_image(&job_path, &strokes)
+                    }
+                })
                 .await;
             let _ = this.update(cx, |root, cx| {
                 match result {
                     Ok(loaded) => {
-                        // The strokes are now part of the file, so drop them.
-                        // Reuse the encoded bytes we just wrote instead of
-                        // re-reading and re-decoding the file from disk.
                         root.image_strokes.remove(&path);
                         root.image_history.remove(&path);
                         root.image_erased.clear();
+                        root.image_adjustments.remove(&path);
+                        root.image_proxies.remove(&path);
+                        if let Some(old_prev) = root.image_adjusted_previews.remove(&path) {
+                            root.image_evicted_previews.push(old_prev);
+                        }
                         root.invalidate_image_ink_cache();
                         root.image_loading.remove(&path);
                         root.image_load_errors.remove(&path);
@@ -5535,6 +6385,10 @@ impl RootView {
                         } else {
                             root.image_assets.remove(&path);
                             root.start_image_load(&path, cx);
+                        }
+                        if let Some(tab) = root.tabs.iter().find(|t| t.path.as_deref() == Some(path.as_str())) {
+                            let tab_id = tab.id;
+                            root.dirty_tabs.remove(&tab_id);
                         }
                         root.set_status_message(format!("Saved {name}"));
                     }
@@ -6324,6 +7178,290 @@ impl RootView {
             .into_any_element()
     }
 
+    /// Visual thumbnail-grid diff for historical PDF versions: shows Added
+    /// (restored), Removed, Moved, and Unchanged pages with status badges.
+    fn render_pdf_history_diff(
+        &self,
+        root: WeakEntity<RootView>,
+        window: &Window,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        let Some(prev) = self.history_preview.as_ref() else {
+            return div().into_any_element();
+        };
+        let Some(pdf_diff) = prev.pdf_diff.as_ref() else {
+            return div().into_any_element();
+        };
+        let t = *crate::theme::active(cx);
+        let is_dark = crate::theme::mode(cx) == ThemeMode::Dark;
+        let thumb_bg = self
+            .pdf_color_preset
+            .palette(crate::theme::mode(cx))
+            .map(|p| p.bg_rgba())
+            .unwrap_or(0xffffffff);
+        let (green_fg, green_bg, green_border) = if is_dark {
+            (0x4ade80ff_u32, 0x16a34a26_u32, 0x4ade8088_u32)
+        } else {
+            (0x15803dff_u32, 0x16a34a1a_u32, 0x16a34a77_u32)
+        };
+        let (red_fg, red_bg, red_border) = if is_dark {
+            (0xf87171ff_u32, 0xdc262626_u32, 0xf8717188_u32)
+        } else {
+            (0xb91c1cff_u32, 0xdc26261a_u32, 0xdc262677_u32)
+        };
+        let (amber_fg, amber_bg, amber_border) = if is_dark {
+            (0xfbbf24ff_u32, 0xf59e0b24_u32, 0xfbbf2488_u32)
+        } else {
+            (0xb45309ff_u32, 0xf59e0b1a_u32, 0xd9770677_u32)
+        };
+
+        const ICON_PDF_MOVED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24"><path d="M0 0h24v24H0z" fill="none"/><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 3v18M6 3l4 4M6 3L2 7m16 14V3m0 18l4-4m-4 4l-4-4"/></svg>"#;
+        const CARD_OUTER_RADIUS: f32 = crate::theme::RADIUS_XL;
+        const CARD_PADDING: f32 = 6.0;
+        const INNER_RADIUS: f32 = CARD_OUTER_RADIUS - CARD_PADDING;
+
+        let mut summary_pills: Vec<gpui::AnyElement> = Vec::new();
+        if pdf_diff.added > 0 {
+            summary_pills.push(
+                div()
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(INNER_RADIUS))
+                    .bg(rgba(green_bg))
+                    .font_family(crate::theme::FONT_MONO)
+                    .text_xs()
+                    .text_color(rgba(green_fg))
+                    .child(format!("+{} added", pdf_diff.added))
+                    .into_any_element(),
+            );
+        }
+        if pdf_diff.removed > 0 {
+            summary_pills.push(
+                div()
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(INNER_RADIUS))
+                    .bg(rgba(red_bg))
+                    .font_family(crate::theme::FONT_MONO)
+                    .text_xs()
+                    .text_color(rgba(red_fg))
+                    .child(format!("-{} removed", pdf_diff.removed))
+                    .into_any_element(),
+            );
+        }
+        if pdf_diff.moved > 0 {
+            summary_pills.push(
+                div()
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(INNER_RADIUS))
+                    .bg(rgba(amber_bg))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .font_family(crate::theme::FONT_MONO)
+                    .text_xs()
+                    .text_color(rgba(amber_fg))
+                    .child(
+                        svg()
+                            .data(ICON_PDF_MOVED)
+                            .w(px(12.))
+                            .h(px(12.))
+                            .text_color(rgba(amber_fg)),
+                    )
+                    .child(format!("{} moved", pdf_diff.moved))
+                    .into_any_element(),
+            );
+        }
+        if !pdf_diff.loading && summary_pills.is_empty() {
+            summary_pills.push(
+                div()
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(INNER_RADIUS))
+                    .bg(rgba(t.bg_hover))
+                    .text_xs()
+                    .text_color(rgba(t.text_muted))
+                    .child("Identical pages")
+                    .into_any_element(),
+            );
+        }
+
+        let mut card_els: Vec<gpui::AnyElement> = Vec::with_capacity(pdf_diff.cards.len());
+        for (idx, card) in pdf_diff.cards.iter().enumerate() {
+            let (badge_text, badge_fg, badge_bg, border_col, card_opacity) = match card.kind {
+                PdfPageDiffKind::Added { page_num } => (
+                    format!("+ Page {page_num}"),
+                    green_fg,
+                    green_bg,
+                    green_border,
+                    1.0_f32,
+                ),
+                PdfPageDiffKind::Removed { page_num } => (
+                    format!("- Removed (p.{page_num})"),
+                    red_fg,
+                    red_bg,
+                    red_border,
+                    0.6_f32,
+                ),
+                PdfPageDiffKind::Moved { from, to } => (
+                    format!("p.{from} → p.{to}"),
+                    amber_fg,
+                    amber_bg,
+                    amber_border,
+                    1.0_f32,
+                ),
+                PdfPageDiffKind::Unchanged { page_num } => (
+                    format!("Page {page_num}"),
+                    t.text_muted,
+                    t.bg_hover,
+                    t.border_color,
+                    0.92_f32,
+                ),
+            };
+
+            card_els.push(
+                div()
+                    .id(format!("pdf-history-diff-card-{idx}"))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(CARD_PADDING))
+                    .p(px(CARD_PADDING))
+                    .rounded(px(CARD_OUTER_RADIUS))
+                    .bg(rgba(t.bg_elevated))
+                    .border_1()
+                    .border_color(rgba(border_col))
+                    .child(
+                        div()
+                            .w(px(card.thumb_w))
+                            .h(px(card.thumb_h))
+                            .rounded(px(INNER_RADIUS))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgba(t.border_color))
+                            .bg(rgba(thumb_bg))
+                            .opacity(card_opacity)
+                            .when_some(card.image.clone(), |d, img_handle| {
+                                d.child(
+                                    gpui::img(gpui::ImageSource::Render(img_handle))
+                                        .size_full()
+                                        .rounded(px((INNER_RADIUS - 1.0).max(2.0)))
+                                        .object_fit(gpui::ObjectFit::Fill),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w(px(card.thumb_w))
+                            .py(px(4.))
+                            .px(px(6.))
+                            .rounded(px(INNER_RADIUS))
+                            .bg(rgba(badge_bg))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.))
+                            .overflow_hidden()
+                            .font_family(crate::theme::FONT_MONO)
+                            .text_xs()
+                            .text_color(rgba(badge_fg))
+                            .whitespace_nowrap()
+                            .when(matches!(card.kind, PdfPageDiffKind::Moved { .. }), |d| {
+                                d.child(
+                                    svg()
+                                        .data(ICON_PDF_MOVED)
+                                        .w(px(11.))
+                                        .h(px(11.))
+                                        .flex_shrink_0()
+                                        .text_color(rgba(badge_fg)),
+                                )
+                            })
+                            .child(badge_text),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let (left_occ, right_occ) = self.dock_occupancy();
+        let scroll_offset = prev.scroll_offset;
+        let view_h = (window.viewport_size().height.as_f32()
+            - TOP_BAR_HEIGHT
+            - TOOLBAR_HEIGHT
+            - BOTTOM_BAR_HEIGHT)
+            .max(120.0);
+        let root_wheel = root.clone();
+
+        div()
+            .id("pdf-history-diff-viewport")
+            .relative()
+            .flex_1()
+            .size_full()
+            .pl(px(left_occ))
+            .pr(px(right_occ))
+            .overflow_hidden()
+            .bg(rgba(t.bg_canvas))
+            .on_scroll_wheel(move |ev: &gpui::ScrollWheelEvent, _, cx| {
+                let dy = match ev.delta {
+                    gpui::ScrollDelta::Lines(l) => l.y * 44.0,
+                    gpui::ScrollDelta::Pixels(p) => p.y.as_f32(),
+                };
+                let _ = root_wheel.update(cx, |root, cx| {
+                    root.scroll_history_diff(dy, view_h, cx);
+                });
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .relative()
+                    .top(px(-scroll_offset))
+                    .w_full()
+                    .px(px(28.))
+                    .py(px(22.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgba(t.text_primary))
+                                    .child(prev.title.clone()),
+                            )
+                            .children(summary_pills),
+                    )
+                    .when(pdf_diff.loading, |d| {
+                        d.child(
+                            div()
+                                .text_sm()
+                                .text_color(rgba(t.text_muted))
+                                .child("Comparing PDF pages…"),
+                        )
+                    })
+                    .when(!pdf_diff.loading, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_start()
+                                .gap(px(18.))
+                                .children(card_els),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
     /// Virtualized inline word-level diff canvas shown when a saved version is
     /// selected in the Version History sidebar: uses the exact full-width
     /// alignment of normal text/code files, with clean red strikethrough and
@@ -6335,6 +7473,15 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        // PDF visual page-level diff grid.
+        if self
+            .history_preview
+            .as_ref()
+            .is_some_and(|p| p.pdf_diff.is_some())
+        {
+            return self.render_pdf_history_diff(root, window, cx);
+        }
+
         let Some((
             version_id,
             file_path,
@@ -6794,12 +7941,12 @@ impl RootView {
             };
             return self.render_image_preview(path, root, window, cx);
         }
+        if self.history_preview.is_some() {
+            return self.render_history_diff_preview(root, geo, window, cx);
+        }
         if viewer_kind(image_path.as_deref()) == ViewerKind::Pdf {
             let Some(path) = image_path.as_deref() else { unreachable!("pdf viewer requires a file path"); };
             return self.render_pdf_preview(path, root, window, cx);
-        }
-        if self.history_preview.is_some() {
-            return self.render_history_diff_preview(root, geo, window, cx);
         }
         let t = *crate::theme::active(cx);
         let is_svg_split = (image_path.as_deref().is_some_and(svg_view::is_svg_path)
@@ -7976,11 +9123,37 @@ impl Render for RootView {
         let t = *crate::theme::active(cx);
         let root = cx.entity().downgrade();
 
+        if self.pending_startup_tab_center {
+            let vp_w = self.tab_viewport_width.get();
+            if vp_w > 1.0 && self.tab_widths.borrow().len() >= self.tabs.len() {
+                self.pending_startup_tab_center = false;
+                self.center_active_tab_if_past_middle(vp_w);
+            }
+        }
+
         // Crisp instant caret blink ticker, started once for the entity's
         // lifetime. Only notifies when `caret_visible()` actually flips so
         // clicking or moving the cursor never triggers an early flash.
         if !self.blink_started {
             self.blink_started = true;
+            // Re-render once right after initial paint so `#tab-viewport` and
+            // tab widths are measured and the active tab centers if past middle.
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(20))
+                    .await;
+                let _ = weak.update(cx, |root, cx| {
+                    if root.pending_startup_tab_center {
+                        let vp_w = root.tab_viewport_width.get();
+                        if vp_w > 1.0 {
+                            root.pending_startup_tab_center = false;
+                            root.center_active_tab_if_past_middle(vp_w);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
             cx.spawn(async move |weak, cx| {
                 loop {
                     cx.background_executor()
@@ -7990,7 +9163,10 @@ impl Render for RootView {
                         .update(cx, |root, cx| {
                             let search_active =
                                 (root.search_open && root.search_focused.is_some())
-                                    || root.active_global_search().is_some_and(|gs| gs.is_focused());
+                                    || root.active_global_search().is_some_and(|gs| gs.is_focused())
+                                    || (root.settings_open
+                                        && root.settings_tab == 2
+                                        && root.settings_shortcut_search_focused);
                             if !search_active {
                                 let is_text_tab = root.tabs.get(root.active_tab).is_some_and(|tab| {
                                     !tab.is_special()
@@ -8440,6 +9616,11 @@ impl Render for RootView {
                     cx,
                 );
                 this.drag_image_crop_to(ev.position.x.as_f32(), ev.position.y.as_f32(), cx);
+                this.update_raw_slider_drag(
+                    ev.position.x.as_f32(),
+                    ev.pressed_button == Some(MouseButton::Left),
+                    cx,
+                );
                 this.scroll_x_drag_to(ev.position.x.as_f32(), cx);
                 let thumb_h = this.scrollbar_thumb_height(window);
                 let view_h = Self::viewport_h(window);
@@ -8447,6 +9628,7 @@ impl Render for RootView {
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, window, cx| {
                 this.image_crop_drag = None;
+                this.raw_slider_drag = None;
                 if let Some(sel) = &mut this.pdf_selection {
                     sel.dragging = false;
                 }
@@ -8577,6 +9759,9 @@ impl Render for RootView {
             .when_some(self.render_image_context_menu(root.clone(), window, cx), |d, menu| {
                 d.child(deferred(menu).with_priority(5))
             })
+            .when_some(self.render_pdf_page_context_menu(root.clone(), window, cx), |d, menu| {
+                d.child(deferred(menu).with_priority(6))
+            })
             .when_some(self.render_tab_context_menu(root.clone(), window, cx), |d, menu| {
                 d.child(deferred(menu).with_priority(1050))
             })
@@ -8602,7 +9787,7 @@ impl Render for RootView {
                         })
                         .child(
                             div()
-                                .w(rem(420.)).rounded(rem(20.))
+                                .w(rem(420.)).rounded(rem(crate::theme::RADIUS_XL))
                                 .bg(rgba(t.bg_canvas)).border_1().border_color(rgba(t.border_subtle))
                                 .p(rem(10.)).flex().flex_col().gap(rem(8.))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -8633,381 +9818,32 @@ impl Render for RootView {
                         ),
                 ).with_priority(10000))
             })
-            .when(self.settings_open, |d| {
-                let shell = root.clone();
-                let shell_click = shell.clone();
-                let shell_close = shell.clone();
-                let shell_light = shell.clone();
-                let shell_dark = shell.clone();
-                let wrap_text = self.wrap_text_files;
-                let wrap_code = self.wrap_code_files;
-                let line_numbers = self.line_numbers;
-                let syntax_highlighting = self.syntax_highlighting;
+            .when(self.settings_open || self.settings_progress > 0.005, |d| {
                 let is_dark = crate::theme::mode(cx) == ThemeMode::Dark;
-                let tab = self.settings_tab;
-                let section_title = if tab == 0 { "General" } else { "Formatting" };
-                d.child(
-                    deferred(
-                        div()
-                            .absolute()
-                            .top(px(0.))
-                            .bottom(px(0.))
-                            .left(px(0.))
-                            .right(px(0.))
-                            .bg(rgba(0x00000055))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                let _ = shell_click.update(cx, |root, cx| {
-                                    root.settings_open = false;
-                                    cx.notify();
-                                });
-                            })
-                            .child(
-                                div()
-                                    .w(rem(620.))
-                                    .h(rem(410.))
-                                    .rounded(rem(12.))
-                                    .bg(rgba(t.bg_canvas))
-                                    .border_1()
-                                    .border_color(rgba(t.border_strong))
-                                    .shadow(vec![t.shadow_lg()])
-                                    .flex()
-                                    .flex_row()
-                                    .overflow_hidden()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .child(
-                                        div()
-                                            .w(rem(168.))
-                                            .h_full()
-                                            .bg(rgba(t.bg_sunken))
-                                            .border_r_1()
-                                            .border_color(rgba(t.border_subtle))
-                                            .flex()
-                                            .flex_col()
-                                            .p(rem(12.))
-                                            .gap(rem(4.))
-                                            .child(
-                                                div()
-                                                    .px(rem(8.))
-                                                    .pb(rem(6.))
-                                                    .text_xs()
-                                                    .font_weight(WEIGHT_MEDIUM)
-                                                    .text_color(rgba(t.text_faint))
-                                                    .child("Settings"),
-                                            )
-                                            .child(settings_tab_button(t, shell.clone(), 0, "General", tab == 0))
-                                            .child(settings_tab_button(t, shell.clone(), 1, "Formatting", tab == 1)),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .h_full()
-                                            .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .px(rem(20.))
-                                                    .py(rem(14.))
-                                                    .border_b_1()
-                                                    .border_color(rgba(t.border_subtle))
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .text_base()
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(rgba(t.text_primary))
-                                                            .child(section_title),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("settings-close")
-                                                            .w(rem(24.))
-                                                            .h(rem(24.))
-                                                            .rounded(rem(6.))
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .cursor_pointer()
-                                                            .text_sm()
-                                                            .text_color(rgba(t.text_secondary))
-                                                            .hover(|s| s.bg(rgba(t.bg_hover)).text_color(rgba(t.text_primary)))
-                                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                                let _ = shell_close.update(cx, |root, cx| {
-                                                                    root.settings_open = false;
-                                                                    cx.notify();
-                                                                });
-                                                            })
-                                                            .child("âœ•"),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .px(rem(20.))
-                                                    .py(rem(14.))
-                                                    .flex()
-                                                    .flex_col()
-                                                    .when(tab == 0, |c| {
-                                                        c.child(
-                                                            div()
-                                                                .py(rem(12.))
-                                                                .border_b_1()
-                                                                .border_color(rgba(t.border_color))
-                                                                .flex()
-                                                                .flex_row()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .gap(rem(16.))
-                                                                .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .flex_col()
-                                                                        .gap(rem(2.))
-                                                                        .child(
-                                                                            div()
-                                                                                .text_sm()
-                                                                                .font_weight(WEIGHT_MEDIUM)
-                                                                                .text_color(rgba(t.text_primary))
-                                                                                .child("Appearance"),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .text_xs()
-                                                                                .text_color(rgba(t.text_secondary))
-                                                                                .child("Switch between Paper Light and Paper Dark."),
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .p(rem(2.))
-                                                                        .rounded(rem(8.))
-                                                                        .bg(rgba(t.bg_sunken))
-                                                                        .border_1()
-                                                                        .border_color(rgba(t.border_color))
-                                                                        .flex()
-                                                                        .flex_row()
-                                                                        .gap(rem(2.))
-                                                                        .child(
-                                                                            div()
-                                                                                .id("settings-theme-light")
-                                                                                .px(rem(12.))
-                                                                                .py(rem(4.))
-                                                                                .rounded(rem(6.))
-                                                                                .cursor_pointer()
-                                                                                .text_xs()
-                                                                                .font_weight(WEIGHT_MEDIUM)
-                                                                                .bg(rgba(if !is_dark { t.bg_canvas } else { 0x00000000 }))
-                                                                                .text_color(rgba(if !is_dark { t.text_primary } else { t.text_secondary }))
-                                                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                                                    crate::theme::state::set_mode(ThemeMode::Light, cx);
-                                                                                    let _ = shell_light.update(cx, |root, cx| {
-                                                                                        root.store.set("theme.mode", "light");
-                                                                                        cx.notify();
-                                                                                    });
-                                                                                })
-                                                                                .child("Light"),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .id("settings-theme-dark")
-                                                                                .px(rem(12.))
-                                                                                .py(rem(4.))
-                                                                                .rounded(rem(6.))
-                                                                                .cursor_pointer()
-                                                                                .text_xs()
-                                                                                .font_weight(WEIGHT_MEDIUM)
-                                                                                .bg(rgba(if is_dark { t.bg_canvas } else { 0x00000000 }))
-                                                                                .text_color(rgba(if is_dark { t.text_primary } else { t.text_secondary }))
-                                                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                                                    crate::theme::state::set_mode(ThemeMode::Dark, cx);
-                                                                                    let _ = shell_dark.update(cx, |root, cx| {
-                                                                                        root.store.set("theme.mode", "dark");
-                                                                                        cx.notify();
-                                                                                    });
-                                                                                })
-                                                                                .child("Dark"),
-                                                                        ),
-                                                                ),
-                                                        )
-                                                        .child({
-                                                            let shell_dec = shell.clone();
-                                                            let shell_reset = shell.clone();
-                                                            let shell_inc = shell.clone();
-                                                            let cur_scale = self.ui_scale;
-                                                            let scale_pct = (cur_scale * 100.0).round() as i32;
-                                                            div()
-                                                                .py(crate::theme::rem(12.))
-                                                                .border_b_1()
-                                                                .border_color(rgba(t.border_color))
-                                                                .flex()
-                                                                .flex_row()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .gap(crate::theme::rem(16.))
-                                                                .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .flex_col()
-                                                                        .gap(crate::theme::rem(2.))
-                                                                        .child(
-                                                                            div()
-                                                                                .text_sm()
-                                                                                .font_weight(WEIGHT_MEDIUM)
-                                                                                .text_color(rgba(t.text_primary))
-                                                                                .child("UI Scale"),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .text_xs()
-                                                                                .text_color(rgba(t.text_secondary))
-                                                                                .child("Scale interface controls, icons, and text (75% – 150%)."),
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .p(crate::theme::rem(2.))
-                                                                        .rounded(crate::theme::rem(8.))
-                                                                        .bg(rgba(t.bg_sunken))
-                                                                        .border_1()
-                                                                        .border_color(rgba(t.border_color))
-                                                                        .flex()
-                                                                        .flex_row()
-                                                                        .items_center()
-                                                                        .gap(crate::theme::rem(2.))
-                                                                        .child(
-                                                                            div()
-                                                                                .id("settings-scale-dec")
-                                                                                .w(crate::theme::rem(24.))
-                                                                                .h(crate::theme::rem(22.))
-                                                                                .rounded(crate::theme::rem(6.))
-                                                                                .flex()
-                                                                                .items_center()
-                                                                                .justify_center()
-                                                                                .cursor_pointer()
-                                                                                .text_xs()
-                                                                                .font_weight(WEIGHT_MEDIUM)
-                                                                                .text_color(rgba(if cur_scale <= 0.76 {
-                                                                                    t.text_faint
-                                                                                } else {
-                                                                                    t.text_primary
-                                                                                }))
-                                                                                .hover(|s| s.bg(rgba(t.bg_hover)))
-                                                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                                                    let _ = shell_dec.update(cx, |root, cx| {
-                                                                                        root.set_ui_scale(root.ui_scale - 0.05, cx);
-                                                                                    });
-                                                                                })
-                                                                                .child("−"),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .id("settings-scale-reset")
-                                                                                .min_w(crate::theme::rem(44.))
-                                                                                .h(crate::theme::rem(22.))
-                                                                                .px(crate::theme::rem(6.))
-                                                                                .rounded(crate::theme::rem(6.))
-                                                                                .bg(rgba(t.bg_canvas))
-                                                                                .hover(|s| s.bg(rgba(t.bg_hover)))
-                                                                                .flex()
-                                                                                .items_center()
-                                                                                .justify_center()
-                                                                                .cursor_pointer()
-                                                                                .text_xs()
-                                                                                .font_weight(WEIGHT_MEDIUM)
-                                                                                .text_color(rgba(t.text_primary))
-                                                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                                                    let _ = shell_reset.update(cx, |root, cx| {
-                                                                                        root.set_ui_scale(1.0, cx);
-                                                                                    });
-                                                                                })
-                                                                                .child(format!("{scale_pct}%")),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .id("settings-scale-inc")
-                                                                                .w(crate::theme::rem(24.))
-                                                                                .h(crate::theme::rem(22.))
-                                                                                .rounded(crate::theme::rem(6.))
-                                                                                .flex()
-                                                                                .items_center()
-                                                                                .justify_center()
-                                                                                .cursor_pointer()
-                                                                                .text_xs()
-                                                                                .font_weight(WEIGHT_MEDIUM)
-                                                                                .text_color(rgba(if cur_scale >= 1.49 {
-                                                                                    t.text_faint
-                                                                                } else {
-                                                                                    t.text_primary
-                                                                                }))
-                                                                                .hover(|s| s.bg(rgba(t.bg_hover)))
-                                                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                                                    let _ = shell_inc.update(cx, |root, cx| {
-                                                                                        root.set_ui_scale(root.ui_scale + 0.05, cx);
-                                                                                    });
-                                                                                })
-                                                                                .child("+"),
-                                                                        ),
-                                                                )
-                                                        })
-                                                        .child(settings_toggle(
-                                                            t,
-                                                            shell.clone(),
-                                                            "Windows \"Open with\"",
-                                                            "Register Peeklet for supported files in Explorer and Default Apps.",
-                                                            self.windows_open_with,
-                                                            "windows_open_with",
-                                                            false,
-                                                        ))
-                                                    })
-                                                    .when(tab == 1, |c| {
-                                                        c.child(settings_toggle(
-                                                            t,
-                                                            shell.clone(),
-                                                            "Wrap text files",
-                                                            "Wrap long lines in plain text and Markdown documents.",
-                                                            wrap_text,
-                                                            "wrap_text",
-                                                            true,
-                                                        ))
-                                                        .child(settings_toggle(
-                                                            t,
-                                                            shell.clone(),
-                                                            "Wrap code files",
-                                                            "Wrap long lines in source code instead of scrolling horizontally.",
-                                                            wrap_code,
-                                                            "wrap_code",
-                                                            true,
-                                                        ))
-                                                        .child(settings_toggle(
-                                                            t,
-                                                            shell.clone(),
-                                                            "Line numbers",
-                                                            "Show the line number gutter beside source code.",
-                                                            line_numbers,
-                                                            "line_numbers",
-                                                            true,
-                                                        ))
-                                                        .child(settings_toggle(
-                                                            t,
-                                                            shell.clone(),
-                                                            "Syntax highlighting",
-                                                            "Colorize keywords, strings, and comments in code files.",
-                                                            syntax_highlighting,
-                                                            "syntax_highlighting",
-                                                            false,
-                                                        ))
-                                                    }),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    .with_priority(10000),
-                )
+                d.child(render_settings_modal(
+                    t,
+                    root.clone(),
+                    SettingsModalState {
+                        tab: self.settings_tab,
+                        is_dark,
+                        ui_scale: self.ui_scale,
+                        windows_open_with: self.windows_open_with,
+                        windows_open_with_t: self.settings_toggle_visual("windows_open_with", self.windows_open_with),
+                        wrap_text: self.wrap_text_files,
+                        wrap_text_t: self.settings_toggle_visual("wrap_text", self.wrap_text_files),
+                        wrap_code: self.wrap_code_files,
+                        wrap_code_t: self.settings_toggle_visual("wrap_code", self.wrap_code_files),
+                        line_numbers: self.line_numbers,
+                        line_numbers_t: self.settings_toggle_visual("line_numbers", self.line_numbers),
+                        syntax_highlighting: self.syntax_highlighting,
+                        syntax_highlighting_t: self.settings_toggle_visual("syntax_highlighting", self.syntax_highlighting),
+                        shortcut_query: &self.settings_shortcut_query,
+                        shortcut_search_focused: self.settings_shortcut_search_focused,
+                        caret_visible: self.caret_visible(),
+                        scroll_handle: &self.settings_scroll_handle,
+                        progress: self.settings_progress.clamp(0.0, 1.0),
+                    },
+                ))
             })
     }
 }

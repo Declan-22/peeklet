@@ -24,6 +24,164 @@ pub(super) struct LoadedImage {
     pub height: u32,
 }
 
+/// Non-destructive Camera Raw adjustments for an image tab.
+/// Every slider lives in `-1.0..=1.0` with `0.0` as neutral/identity.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub(crate) struct ImageAdjustments {
+    // Light
+    pub brightness: f32,
+    pub exposure: f32,
+    pub contrast: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub vignette: f32,
+    // Color
+    pub saturation: f32,
+    pub vibrance: f32,
+    pub temperature: f32,
+    pub tint: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RawSliderField {
+    Brightness,
+    Exposure,
+    Contrast,
+    Highlights,
+    Shadows,
+    Vignette,
+    Saturation,
+    Vibrance,
+    Temperature,
+    Tint,
+}
+
+impl RawSliderField {
+    pub const LIGHT: [Self; 6] = [
+        Self::Brightness,
+        Self::Exposure,
+        Self::Contrast,
+        Self::Highlights,
+        Self::Shadows,
+        Self::Vignette,
+    ];
+
+    pub const COLOR: [Self; 4] = [
+        Self::Saturation,
+        Self::Vibrance,
+        Self::Temperature,
+        Self::Tint,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Brightness => "raw-slider-brightness",
+            Self::Exposure => "raw-slider-exposure",
+            Self::Contrast => "raw-slider-contrast",
+            Self::Highlights => "raw-slider-highlights",
+            Self::Shadows => "raw-slider-shadows",
+            Self::Vignette => "raw-slider-vignette",
+            Self::Saturation => "raw-slider-saturation",
+            Self::Vibrance => "raw-slider-vibrance",
+            Self::Temperature => "raw-slider-temperature",
+            Self::Tint => "raw-slider-tint",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Brightness => "Brightness",
+            Self::Exposure => "Exposure",
+            Self::Contrast => "Contrast",
+            Self::Highlights => "Highlights",
+            Self::Shadows => "Shadows",
+            Self::Vignette => "Vignette",
+            Self::Saturation => "Saturation",
+            Self::Vibrance => "Vibrance",
+            Self::Temperature => "Temperature",
+            Self::Tint => "Tint",
+        }
+    }
+
+    pub fn format_value(self, v: f32) -> String {
+        if matches!(self, Self::Exposure) {
+            let ev = v * 2.0;
+            if ev.abs() < 0.005 {
+                "0.00".to_string()
+            } else if ev > 0.0 {
+                format!("+{ev:.2}")
+            } else {
+                format!("{ev:.2}")
+            }
+        } else {
+            let pct = (v * 100.0).round() as i32;
+            if pct == 0 {
+                "0".to_string()
+            } else if pct > 0 {
+                format!("+{pct}")
+            } else {
+                format!("{pct}")
+            }
+        }
+    }
+}
+
+impl ImageAdjustments {
+    pub fn is_identity(&self) -> bool {
+        let eps = 0.0005;
+        self.brightness.abs() < eps
+            && self.exposure.abs() < eps
+            && self.contrast.abs() < eps
+            && self.highlights.abs() < eps
+            && self.shadows.abs() < eps
+            && self.vignette.abs() < eps
+            && self.saturation.abs() < eps
+            && self.vibrance.abs() < eps
+            && self.temperature.abs() < eps
+            && self.tint.abs() < eps
+    }
+
+    pub fn get(&self, field: RawSliderField) -> f32 {
+        match field {
+            RawSliderField::Brightness => self.brightness,
+            RawSliderField::Exposure => self.exposure,
+            RawSliderField::Contrast => self.contrast,
+            RawSliderField::Highlights => self.highlights,
+            RawSliderField::Shadows => self.shadows,
+            RawSliderField::Vignette => self.vignette,
+            RawSliderField::Saturation => self.saturation,
+            RawSliderField::Vibrance => self.vibrance,
+            RawSliderField::Temperature => self.temperature,
+            RawSliderField::Tint => self.tint,
+        }
+    }
+
+    pub fn set(&mut self, field: RawSliderField, val: f32) {
+        let v = val.clamp(-1.0, 1.0);
+        match field {
+            RawSliderField::Brightness => self.brightness = v,
+            RawSliderField::Exposure => self.exposure = v,
+            RawSliderField::Contrast => self.contrast = v,
+            RawSliderField::Highlights => self.highlights = v,
+            RawSliderField::Shadows => self.shadows = v,
+            RawSliderField::Vignette => self.vignette = v,
+            RawSliderField::Saturation => self.saturation = v,
+            RawSliderField::Vibrance => self.vibrance = v,
+            RawSliderField::Temperature => self.temperature = v,
+            RawSliderField::Tint => self.tint = v,
+        }
+    }
+}
+
+/// Downscaled RGBA proxy cached per open image for real-time 60fps Camera Raw
+/// slider previews without decoding or processing full 4K+ originals on every tick.
+#[derive(Clone)]
+pub(super) struct ImagePreviewProxy {
+    pub rgba: Arc<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct PdfMetadata {
     pub page_count: usize,
@@ -305,6 +463,13 @@ pub(super) struct PdfDocState {
     pub order_undo: Vec<Vec<usize>>,
     /// Redo stack of undone `page_order` snapshots.
     pub order_redo: Vec<Vec<usize>>,
+    /// Currently selected display slot indices in the PDF Pages sidebar.
+    pub selected_pages: std::collections::BTreeSet<usize>,
+    /// Anchor display slot index for Shift+Click range selection.
+    pub selection_anchor: Option<usize>,
+    /// True when `bytes` were mutated in memory (e.g. cross-PDF paste) and
+    /// haven't been saved to disk yet.
+    pub saved_bytes_dirty: bool,
     /// The `PdfColorPalette` used for currently cached `pages` and `thumbnails`.
     pub rendered_palette: Option<PdfColorPalette>,
 }
@@ -890,9 +1055,12 @@ fn extract_lopdf_page_spans(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> 
 /// Fast initial PDF load (~20ms): inspects metadata & positioned text via `lopdf`
 /// and reads page dimensions via `hayro`, without rasterizing any pixels yet.
 pub(super) fn load_pdf_summary(path: &str) -> Option<PdfDocSummary> {
-    const MAX_PDF_PAGES: usize = 128;
-
     let bytes = Arc::new(std::fs::read(path).ok()?);
+    load_pdf_summary_from_bytes(bytes)
+}
+
+pub(super) fn load_pdf_summary_from_bytes(bytes: Arc<Vec<u8>>) -> Option<PdfDocSummary> {
+    const MAX_PDF_PAGES: usize = 128;
 
     let mut meta = PdfMetadata::default();
     let mut page_texts: Vec<Vec<PdfTextSpan>> = Vec::new();
@@ -1052,6 +1220,248 @@ pub(super) fn load_image_asset(path: &str) -> Option<LoadedImage> {
         width,
         height,
     })
+}
+
+/// Decode an image into a bounded RGBA proxy (`<= 640px` longest edge) for
+/// smooth real-time Camera Raw slider previewing.
+pub(super) fn load_image_proxy(path: &str) -> Option<ImagePreviewProxy> {
+    const MAX_PROXY_EDGE: u32 = 640;
+    let bytes = std::fs::read(path).ok()?;
+    let reader = image::ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = decoder.orientation().ok();
+    let mut decoded = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(o) = orientation {
+        decoded.apply_orientation(o);
+    }
+    let max_edge = decoded.width().max(decoded.height());
+    if max_edge > MAX_PROXY_EDGE {
+        let scale = MAX_PROXY_EDGE as f32 / max_edge as f32;
+        decoded = decoded.resize(
+            (decoded.width() as f32 * scale).round().max(1.0) as u32,
+            (decoded.height() as f32 * scale).round().max(1.0) as u32,
+            image::imageops::FilterType::Triangle,
+        );
+    }
+    let rgba = decoded.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(ImagePreviewProxy {
+        rgba: Arc::new(rgba.into_raw()),
+        width,
+        height,
+    })
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Apply all 10 Camera Raw adjustments to an RGBA buffer in-place (or into a
+/// newly allocated buffer). When `swap_rb` is true, outputs BGRA directly for
+/// `gpui::RenderImage`.
+pub(super) fn apply_image_adjustments(
+    src_rgba: &[u8],
+    width: u32,
+    height: u32,
+    adj: &ImageAdjustments,
+    swap_rb: bool,
+) -> Vec<u8> {
+    let mut out = vec![0u8; src_rgba.len()];
+    let w_f = width.max(1) as f32;
+    let h_f = height.max(1) as f32;
+    let inv_w = 1.0 / w_f;
+    let inv_h = 1.0 / h_f;
+
+    let exp_mult = 2.0_f32.powf(adj.exposure * 2.0);
+    let bright_add = adj.brightness * 0.28;
+    let contrast_k = if adj.contrast >= 0.0 {
+        1.0 + adj.contrast * 1.15
+    } else {
+        1.0 + adj.contrast * 0.75
+    };
+    let hi_amt = adj.highlights * 0.45;
+    let sh_amt = adj.shadows * 0.45;
+    let vig_amt = adj.vignette;
+    let sat_k = 1.0 + adj.saturation;
+    let vib_amt = adj.vibrance;
+    let temp_r = adj.temperature * 0.14;
+    let temp_b = -adj.temperature * 0.14;
+    let tint_g = -adj.tint * 0.12;
+    let tint_rb = adj.tint * 0.04;
+
+    let has_vignette = vig_amt.abs() > 0.0005;
+    let has_hi_sh = hi_amt.abs() > 0.0005 || sh_amt.abs() > 0.0005;
+    let has_color = sat_k != 1.0
+        || vib_amt.abs() > 0.0005
+        || adj.temperature.abs() > 0.0005
+        || adj.tint.abs() > 0.0005;
+
+    let inv_255 = 1.0 / 255.0;
+    for (px_idx, (src, dst)) in src_rgba
+        .chunks_exact(4)
+        .zip(out.chunks_exact_mut(4))
+        .enumerate()
+    {
+        let mut r = src[0] as f32 * inv_255;
+        let mut g = src[1] as f32 * inv_255;
+        let mut b = src[2] as f32 * inv_255;
+
+        // 1. Exposure + Brightness
+        r = r * exp_mult + bright_add;
+        g = g * exp_mult + bright_add;
+        b = b * exp_mult + bright_add;
+
+        // 2. Contrast around midpoint 0.5
+        if (contrast_k - 1.0).abs() > 0.0005 {
+            r = (r - 0.5) * contrast_k + 0.5;
+            g = (g - 0.5) * contrast_k + 0.5;
+            b = (b - 0.5) * contrast_k + 0.5;
+        }
+
+        // 3. Highlights & Shadows (luminance-weighted)
+        if has_hi_sh {
+            let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+            let mut delta = 0.0_f32;
+            if hi_amt.abs() > 0.0005 {
+                let hw = smoothstep(0.35, 1.0, lum);
+                delta += hi_amt * hw;
+            }
+            if sh_amt.abs() > 0.0005 {
+                let sw = 1.0 - smoothstep(0.0, 0.65, lum);
+                delta += sh_amt * sw;
+            }
+            r += delta;
+            g += delta;
+            b += delta;
+        }
+
+        // 4. Color: Temperature, Tint, Vibrance, Saturation
+        if has_color {
+            r += temp_r + tint_rb;
+            g += tint_g;
+            b += temp_b + tint_rb;
+
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let mut chroma_k = sat_k;
+            if vib_amt.abs() > 0.0005 {
+                let max_c = r.max(g).max(b);
+                let min_c = r.min(g).min(b);
+                let cur_sat = (max_c - min_c).clamp(0.0, 1.0);
+                // Boost muted pixels more than already-saturated pixels.
+                chroma_k *= (1.0 + vib_amt * (1.0 - cur_sat)).max(0.0);
+            }
+            if (chroma_k - 1.0).abs() > 0.0005 {
+                r = lum + (r - lum) * chroma_k;
+                g = lum + (g - lum) * chroma_k;
+                b = lum + (b - lum) * chroma_k;
+            }
+        }
+
+        // 5. Vignette (smooth radial falloff from center)
+        if has_vignette {
+            let x = (px_idx as u32 % width) as f32 * inv_w * 2.0 - 1.0;
+            let y = (px_idx as u32 / width) as f32 * inv_h * 2.0 - 1.0;
+            let dist = (x * x + y * y).sqrt();
+            let falloff = smoothstep(0.45, 1.42, dist);
+            let factor = (1.0 - vig_amt * 0.75 * falloff).clamp(0.0, 1.6);
+            r *= factor;
+            g *= factor;
+            b *= factor;
+        }
+
+        let rb = (r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        let gb = (g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        let bb = (b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        if swap_rb {
+            dst[0] = bb;
+            dst[1] = gb;
+            dst[2] = rb;
+        } else {
+            dst[0] = rb;
+            dst[1] = gb;
+            dst[2] = bb;
+        }
+        dst[3] = src[3];
+    }
+    out
+}
+
+/// Produce a GPUI `RenderImage` (BGRA) from a cached proxy + adjustments.
+pub(super) fn render_adjusted_image_preview(
+    proxy: &ImagePreviewProxy,
+    adj: &ImageAdjustments,
+) -> Option<Arc<gpui::RenderImage>> {
+    let bgra = apply_image_adjustments(&proxy.rgba, proxy.width, proxy.height, adj, true);
+    let img_buf = image::RgbaImage::from_raw(proxy.width, proxy.height, bgra)?;
+    let frame = image::Frame::new(img_buf);
+    Some(Arc::new(gpui::RenderImage::new(vec![frame])))
+}
+
+/// Apply Camera Raw adjustments (and optional ink strokes) at full resolution
+/// and write the result back to `path`, returning the reloaded `LoadedImage`.
+pub(super) fn bake_adjusted_image(
+    path: &str,
+    adj: &ImageAdjustments,
+    strokes: &[super::ink::InkStroke],
+) -> Result<Option<LoadedImage>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Read failed: {e}"))?;
+    let reader = image::ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Format error: {e}"))?;
+    let format = reader.format().unwrap_or(image::ImageFormat::Png);
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("Decode error: {e}"))?;
+    let orientation = decoder.orientation().ok();
+    let mut decoded = image::DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("Decode error: {e}"))?;
+    if let Some(o) = orientation {
+        decoded.apply_orientation(o);
+    }
+    let rgba = decoded.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let adjusted_raw = if adj.is_identity() {
+        rgba.into_raw()
+    } else {
+        apply_image_adjustments(&rgba.into_raw(), w, h, adj, false)
+    };
+    let adjusted_img = image::RgbaImage::from_raw(w, h, adjusted_raw)
+        .ok_or_else(|| "Image buffer error".to_string())?;
+    let dyn_img = image::DynamicImage::ImageRgba8(adjusted_img);
+    let mut out_buf = Cursor::new(Vec::new());
+    let save_fmt = match format {
+        image::ImageFormat::Jpeg => image::ImageFormat::Jpeg,
+        image::ImageFormat::Bmp => image::ImageFormat::Bmp,
+        image::ImageFormat::Tiff => image::ImageFormat::Tiff,
+        _ => image::ImageFormat::Png,
+    };
+    if save_fmt == image::ImageFormat::Jpeg {
+        dyn_img
+            .to_rgb8()
+            .write_to(&mut out_buf, save_fmt)
+            .map_err(|e| format!("Encode failed: {e}"))?;
+    } else {
+        dyn_img
+            .write_to(&mut out_buf, save_fmt)
+            .map_err(|e| format!("Encode failed: {e}"))?;
+    }
+    let out_bytes = out_buf.into_inner();
+    std::fs::write(path, &out_bytes).map_err(|e| format!("Write failed: {e}"))?;
+
+    if !strokes.is_empty() {
+        return bake_annotated_image(path, strokes);
+    }
+
+    let gpui_fmt = to_gpui_image_format(save_fmt).unwrap_or(gpui::ImageFormat::Png);
+    Ok(Some(LoadedImage {
+        image: Arc::new(gpui::Image::from_bytes(gpui_fmt, out_bytes)),
+        width: w,
+        height: h,
+    }))
 }
 
 /// Build a raster path for a stroke, offset into the output canvas.
@@ -1768,43 +2178,10 @@ fn visible(points: &[(f32, f32)], x: f32, y: f32, w: f32, h: f32) -> bool {
     min_x <= x + w && max_x >= x && min_y <= y + h && max_y >= y
 }
 
-/// Reorder the pages of a PDF in memory according to `page_order`
-/// (`page_order[new_slot] = orig_page_idx`) using `lopdf`, preserving inherited
-/// page attributes (`MediaBox`, `CropBox`, `Rotate`, `Resources`) when
-/// flattening the `/Pages` tree.
-pub(super) fn save_reordered_pdf_bytes(
-    bytes: &[u8],
-    page_order: &[usize],
-) -> Result<Vec<u8>, String> {
-    let mut doc = lopdf::Document::load_mem(bytes).map_err(|e| format!("{e}"))?;
-    let pages_map = doc.get_pages();
-    let orig_ids: Vec<lopdf::ObjectId> = pages_map.values().copied().collect();
-    if page_order.len() != orig_ids.len() {
-        return Err("page_order length mismatch".into());
-    }
-    if page_order.iter().any(|&idx| idx >= orig_ids.len()) {
-        return Err("page_order index out of bounds".into());
-    }
-
-    let catalog_id = doc
-        .trailer
-        .get(b"Root")
-        .ok()
-        .and_then(|o| o.as_reference().ok())
-        .ok_or_else(|| "missing PDF catalog".to_string())?;
-    let pages_root_id = doc
-        .get_object(catalog_id)
-        .ok()
-        .and_then(|o| o.as_dict().ok())
-        .and_then(|d| d.get(b"Pages").ok())
-        .and_then(|o| o.as_reference().ok())
-        .ok_or_else(|| "missing PDF Pages root".to_string())?;
-
-    // Resolve inherited attributes from any intermediate /Pages nodes before
-    // flattening all page objects directly under `pages_root_id`.
+fn resolve_inherited_page_attrs(doc: &mut lopdf::Document, page_ids: &[lopdf::ObjectId]) {
     let inherit_keys: [&[u8]; 4] = [b"MediaBox", b"CropBox", b"Rotate", b"Resources"];
     let mut inherited: Vec<(lopdf::ObjectId, Vec<(&[u8], lopdf::Object)>)> = Vec::new();
-    for &page_id in &orig_ids {
+    for &page_id in page_ids {
         let mut additions = Vec::new();
         for &key in &inherit_keys {
             let has_own = doc
@@ -1849,17 +2226,70 @@ pub(super) fn save_reordered_pdf_bytes(
             }
         }
     }
+}
 
-    let mut new_kids: Vec<lopdf::Object> = Vec::with_capacity(page_order.len());
-    for &src_idx in page_order {
-        let page_id = orig_ids[src_idx];
-        if let Ok(lopdf::Object::Dictionary(dict)) = doc.get_object_mut(page_id) {
-            dict.set("Parent", lopdf::Object::Reference(pages_root_id));
-        }
-        new_kids.push(lopdf::Object::Reference(page_id));
+fn pages_root_id(doc: &lopdf::Document) -> Result<lopdf::ObjectId, String> {
+    let catalog_id = doc
+        .trailer
+        .get(b"Root")
+        .ok()
+        .and_then(|o| o.as_reference().ok())
+        .ok_or_else(|| "missing PDF catalog".to_string())?;
+    doc.get_object(catalog_id)
+        .ok()
+        .and_then(|o| o.as_dict().ok())
+        .and_then(|d| d.get(b"Pages").ok())
+        .and_then(|o| o.as_reference().ok())
+        .ok_or_else(|| "missing PDF Pages root".to_string())
+}
+
+/// Reorder, delete, or duplicate pages of a PDF in memory according to
+/// `page_order` (`page_order[new_slot] = orig_page_idx`) using `lopdf`,
+/// preserving inherited page attributes (`MediaBox`, `CropBox`, `Rotate`,
+/// `Resources`) when flattening the `/Pages` tree.
+pub(super) fn save_reordered_pdf_bytes(
+    bytes: &[u8],
+    page_order: &[usize],
+) -> Result<Vec<u8>, String> {
+    let mut doc = lopdf::Document::load_mem(bytes).map_err(|e| format!("{e}"))?;
+    let pages_map = doc.get_pages();
+    let orig_ids: Vec<lopdf::ObjectId> = pages_map.values().copied().collect();
+    if page_order.is_empty() {
+        return Err("cannot save a PDF with zero pages".into());
+    }
+    if page_order.iter().any(|&idx| idx >= orig_ids.len()) {
+        return Err("page_order index out of bounds".into());
     }
 
-    if let Ok(lopdf::Object::Dictionary(root_pages)) = doc.get_object_mut(pages_root_id) {
+    let pages_root = pages_root_id(&doc)?;
+    resolve_inherited_page_attrs(&mut doc, &orig_ids);
+
+    let mut used_ids: std::collections::HashSet<lopdf::ObjectId> =
+        std::collections::HashSet::with_capacity(page_order.len());
+    let mut new_kids: Vec<lopdf::Object> = Vec::with_capacity(page_order.len());
+    for &src_idx in page_order {
+        let orig_id = orig_ids[src_idx];
+        let kid_id = if used_ids.insert(orig_id) {
+            if let Ok(lopdf::Object::Dictionary(dict)) = doc.get_object_mut(orig_id) {
+                dict.set("Parent", lopdf::Object::Reference(pages_root));
+            }
+            orig_id
+        } else {
+            // Duplicated page: clone the page dictionary into a fresh ObjectId
+            // so every entry in /Pages /Kids is distinct.
+            let mut cloned = doc
+                .get_object(orig_id)
+                .ok()
+                .and_then(|o| o.as_dict().ok())
+                .cloned()
+                .ok_or_else(|| "missing page dictionary".to_string())?;
+            cloned.set("Parent", lopdf::Object::Reference(pages_root));
+            doc.add_object(lopdf::Object::Dictionary(cloned))
+        };
+        new_kids.push(lopdf::Object::Reference(kid_id));
+    }
+
+    if let Ok(lopdf::Object::Dictionary(root_pages)) = doc.get_object_mut(pages_root) {
         root_pages.set("Kids", lopdf::Object::Array(new_kids));
         root_pages.set("Count", lopdf::Object::Integer(page_order.len() as i64));
     }
@@ -1867,6 +2297,199 @@ pub(super) fn save_reordered_pdf_bytes(
     let mut out = Vec::new();
     doc.save_to(&mut out).map_err(|e| format!("{e}"))?;
     Ok(out)
+}
+
+fn rewrite_obj_refs(
+    obj: &mut lopdf::Object,
+    src_doc: &lopdf::Document,
+    target_doc: &mut lopdf::Document,
+    remap: &mut std::collections::HashMap<lopdf::ObjectId, lopdf::ObjectId>,
+) {
+    match obj {
+        lopdf::Object::Reference(id) => {
+            if let Some(new_id) = copy_object_recursive(src_doc, target_doc, *id, remap) {
+                *id = new_id;
+            }
+        }
+        lopdf::Object::Array(arr) => {
+            for item in arr.iter_mut() {
+                rewrite_obj_refs(item, src_doc, target_doc, remap);
+            }
+        }
+        lopdf::Object::Dictionary(dict) => {
+            let keys: Vec<Vec<u8>> = dict.iter().map(|(k, _)| k.clone()).collect();
+            for key in keys {
+                if key == b"Parent" || key == b"StructTreeRoot" {
+                    continue;
+                }
+                if let Ok(val) = dict.get_mut(&key) {
+                    rewrite_obj_refs(val, src_doc, target_doc, remap);
+                }
+            }
+        }
+        lopdf::Object::Stream(stream) => {
+            let keys: Vec<Vec<u8>> = stream.dict.iter().map(|(k, _)| k.clone()).collect();
+            for key in keys {
+                if key == b"Parent" || key == b"StructTreeRoot" {
+                    continue;
+                }
+                if let Ok(val) = stream.dict.get_mut(&key) {
+                    rewrite_obj_refs(val, src_doc, target_doc, remap);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn copy_object_recursive(
+    src_doc: &lopdf::Document,
+    target_doc: &mut lopdf::Document,
+    id: lopdf::ObjectId,
+    remap: &mut std::collections::HashMap<lopdf::ObjectId, lopdf::ObjectId>,
+) -> Option<lopdf::ObjectId> {
+    if let Some(&existing) = remap.get(&id) {
+        return Some(existing);
+    }
+    let mut cloned = src_doc.get_object(id).ok()?.clone();
+    let new_id = target_doc.new_object_id();
+    remap.insert(id, new_id);
+    rewrite_obj_refs(&mut cloned, src_doc, target_doc, remap);
+    target_doc.objects.insert(new_id, cloned);
+    Some(new_id)
+}
+
+/// Insert one or more pages copied from `src_bytes` (`src_page_indices`,
+/// 0-based) into `target_bytes` (normalized by `target_order`) immediately
+/// after `insert_after_slot` (0-based display slot in `target_order`).
+pub(super) fn insert_pdf_pages_from_bytes(
+    target_bytes: &[u8],
+    target_order: &[usize],
+    insert_after_slot: usize,
+    src_bytes: &[u8],
+    src_page_indices: &[usize],
+) -> Result<Vec<u8>, String> {
+    if src_page_indices.is_empty() {
+        return save_reordered_pdf_bytes(target_bytes, target_order);
+    }
+    let normalized_target = save_reordered_pdf_bytes(target_bytes, target_order)?;
+    let mut target_doc =
+        lopdf::Document::load_mem(&normalized_target).map_err(|e| format!("{e}"))?;
+    let mut src_doc = lopdf::Document::load_mem(src_bytes).map_err(|e| format!("{e}"))?;
+
+    let src_orig_ids: Vec<lopdf::ObjectId> = src_doc.get_pages().values().copied().collect();
+    if src_page_indices.iter().any(|&idx| idx >= src_orig_ids.len()) {
+        return Err("source page index out of bounds".into());
+    }
+    resolve_inherited_page_attrs(&mut src_doc, &src_orig_ids);
+
+    let target_pages_root = pages_root_id(&target_doc)?;
+    let mut existing_kids: Vec<lopdf::Object> = target_doc
+        .get_pages()
+        .values()
+        .copied()
+        .map(lopdf::Object::Reference)
+        .collect();
+
+    let mut remap: std::collections::HashMap<lopdf::ObjectId, lopdf::ObjectId> =
+        std::collections::HashMap::new();
+    let mut inserted_kids: Vec<lopdf::Object> = Vec::with_capacity(src_page_indices.len());
+
+    for &src_idx in src_page_indices {
+        let src_page_id = src_orig_ids[src_idx];
+        let mut page_dict = src_doc
+            .get_object(src_page_id)
+            .ok()
+            .and_then(|o| o.as_dict().ok())
+            .cloned()
+            .ok_or_else(|| "missing source page dictionary".to_string())?;
+        page_dict.remove(b"Parent");
+        page_dict.remove(b"StructParents");
+        let mut page_obj = lopdf::Object::Dictionary(page_dict);
+        rewrite_obj_refs(&mut page_obj, &src_doc, &mut target_doc, &mut remap);
+        if let lopdf::Object::Dictionary(ref mut d) = page_obj {
+            d.set("Parent", lopdf::Object::Reference(target_pages_root));
+        }
+        let new_page_id = target_doc.add_object(page_obj);
+        inserted_kids.push(lopdf::Object::Reference(new_page_id));
+    }
+
+    let insert_pos = (insert_after_slot + 1).min(existing_kids.len());
+    existing_kids.splice(insert_pos..insert_pos, inserted_kids);
+    let total_count = existing_kids.len() as i64;
+
+    if let Ok(lopdf::Object::Dictionary(root_pages)) = target_doc.get_object_mut(target_pages_root)
+    {
+        root_pages.set("Kids", lopdf::Object::Array(existing_kids));
+        root_pages.set("Count", lopdf::Object::Integer(total_count));
+    }
+
+    let mut out = Vec::new();
+    target_doc.save_to(&mut out).map_err(|e| format!("{e}"))?;
+    Ok(out)
+}
+
+/// Compute a fast content fingerprint for each page of a PDF (hashing page
+/// dimensions + content stream bytes) so historical PDF versions can be diffed
+/// page-by-page even for image-only PDFs.
+pub(super) fn pdf_page_fingerprints(bytes: &[u8]) -> Vec<u64> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let Ok(doc) = lopdf::Document::load_mem(bytes) else {
+        return Vec::new();
+    };
+    let page_map = doc.get_pages();
+    let mut out = Vec::with_capacity(page_map.len());
+    for (_, &page_id) in &page_map {
+        let mut h = DefaultHasher::new();
+        let content = doc.get_page_content(page_id);
+        content.hash(&mut h);
+        if let Ok(lopdf::Object::Dictionary(dict)) = doc.get_object(page_id) {
+            if let Ok(mb) = dict.get(b"MediaBox") {
+                format!("{mb:?}").hash(&mut h);
+            }
+            if let Ok(rot) = dict.get(b"Rotate") {
+                format!("{rot:?}").hash(&mut h);
+            }
+        }
+        out.push(h.finish());
+    }
+    out
+}
+
+/// Compute `(pages_added, pages_removed, pages_moved)` between two PDF byte
+/// snapshots by fingerprinting each page's dimensions and content stream.
+pub(super) fn pdf_page_diff_counts(prev_bytes: &[u8], new_bytes: &[u8]) -> (i64, i64, i64) {
+    let prev_fps = pdf_page_fingerprints(prev_bytes);
+    let new_fps = pdf_page_fingerprints(new_bytes);
+    let mut used_prev = vec![false; prev_fps.len()];
+    let mut matched_new = vec![false; new_fps.len()];
+    let mut added = 0i64;
+    let mut moved = 0i64;
+
+    // Pass 1: exact-position matches.
+    for (i, &nfp) in new_fps.iter().enumerate() {
+        if prev_fps.get(i) == Some(&nfp) {
+            used_prev[i] = true;
+            matched_new[i] = true;
+        }
+    }
+    // Pass 2: moved or added pages.
+    for (i, &nfp) in new_fps.iter().enumerate() {
+        if matched_new[i] {
+            continue;
+        }
+        if let Some(p_idx) = (0..prev_fps.len()).find(|&p| !used_prev[p] && prev_fps[p] == nfp) {
+            used_prev[p_idx] = true;
+            moved += 1;
+        } else {
+            added += 1;
+        }
+    }
+    // Pass 3: removed pages.
+    let removed = used_prev.iter().filter(|&&u| !u).count() as i64;
+    (added, removed, moved)
 }
 
 #[cfg(test)]
@@ -1997,5 +2620,106 @@ mod tests {
         let box1 = page_media_box(&reloaded, pages[1]);
         assert!((box0.2 - 400.0).abs() < 0.5);
         assert!((box1.2 - 200.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn pdf_delete_duplicate_and_cross_pdf_paste_work() {
+        let make_pdf = |widths: &[i64]| -> Vec<u8> {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let mut kids = Vec::new();
+            for &w in widths {
+                let c = doc.add_object(Stream::new(dictionary! {}, format!("BT ({w}) Tj ET").into_bytes()));
+                let p = doc.add_object(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), w.into(), 300.into()],
+                    "Contents" => c,
+                });
+                kids.push(p.into());
+            }
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => kids,
+                    "Count" => widths.len() as i64,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            let mut out = Vec::new();
+            doc.save_to(&mut out).expect("serialize test pdf");
+            out
+        };
+
+        let pdf_a = make_pdf(&[200, 400, 600]);
+        let pdf_b = make_pdf(&[333, 555]);
+
+        // Duplicate page 0 and delete page 1: [0, 0, 2]
+        let dup_del = save_reordered_pdf_bytes(&pdf_a, &[0, 0, 2]).expect("duplicate + delete");
+        let reloaded = Document::load_mem(&dup_del).expect("reload dup_del");
+        let pages: Vec<lopdf::ObjectId> = reloaded.get_pages().values().copied().collect();
+        assert_eq!(pages.len(), 3);
+        assert_ne!(pages[0], pages[1], "duplicated pages must have distinct ObjectIds");
+        assert!((page_media_box(&reloaded, pages[0]).2 - 200.0).abs() < 0.5);
+        assert!((page_media_box(&reloaded, pages[1]).2 - 200.0).abs() < 0.5);
+        assert!((page_media_box(&reloaded, pages[2]).2 - 600.0).abs() < 0.5);
+
+        // Cross-PDF paste: paste both pages of pdf_b after slot 0 of pdf_a -> [200, 333, 555, 400, 600]
+        let pasted = insert_pdf_pages_from_bytes(&pdf_a, &[0, 1, 2], 0, &pdf_b, &[0, 1])
+            .expect("cross-pdf paste");
+        let merged = Document::load_mem(&pasted).expect("reload merged pdf");
+        let merged_pages: Vec<lopdf::ObjectId> = merged.get_pages().values().copied().collect();
+        assert_eq!(merged_pages.len(), 5);
+        let widths: Vec<i32> = merged_pages
+            .iter()
+            .map(|&id| page_media_box(&merged, id).2.round() as i32)
+            .collect();
+        assert_eq!(widths, vec![200, 333, 555, 400, 600]);
+
+        // Fingerprints distinguish pages with different dimensions/contents.
+        let fps = pdf_page_fingerprints(&pasted);
+        assert_eq!(fps.len(), 5);
+        assert_ne!(fps[0], fps[1]);
+        assert_ne!(fps[1], fps[2]);
+    }
+
+    #[test]
+    fn camera_raw_adjustments_identity_exposure_saturation_and_vignette() {
+        let src = vec![
+            120, 80, 40, 255, // pixel 0 (corner)
+            120, 80, 40, 255, // pixel 1
+            120, 80, 40, 255, // pixel 2
+            120, 80, 40, 255, // pixel 3
+        ];
+
+        // Identity preserves pixels exactly.
+        let id = ImageAdjustments::default();
+        assert!(id.is_identity());
+        assert_eq!(apply_image_adjustments(&src, 2, 2, &id, false), src);
+
+        // Positive exposure brightens channels.
+        let mut bright = id;
+        bright.exposure = 0.5;
+        let out_exp = apply_image_adjustments(&src, 2, 2, &bright, false);
+        assert!(out_exp[0] > src[0] && out_exp[1] > src[1] && out_exp[2] > src[2]);
+        assert_eq!(out_exp[3], 255);
+
+        // Saturation = -1.0 produces neutral grayscale (R == G == B).
+        let mut desat = id;
+        desat.saturation = -1.0;
+        let out_gray = apply_image_adjustments(&src, 2, 2, &desat, false);
+        assert_eq!(out_gray[0], out_gray[1]);
+        assert_eq!(out_gray[1], out_gray[2]);
+
+        // Positive vignette darkens corner pixels.
+        let mut vig = id;
+        vig.vignette = 0.8;
+        let out_vig = apply_image_adjustments(&src, 2, 2, &vig, false);
+        assert!(out_vig[0] < src[0]);
     }
 }

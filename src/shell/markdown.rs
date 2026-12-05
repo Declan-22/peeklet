@@ -1222,29 +1222,48 @@ pub fn render_markdown_wrapped_row(
             } else {
                 row_text
             };
-            let parsed = parse_inline(content, t);
-            let size = match level {
-                1 => 20.0,
-                2 => 18.0,
-                3 => 16.5,
-                4 => 15.0,
-                _ => font_size,
+            let mut parsed = parse_inline(content, t);
+            // Headings already default to MEDIUM weight, so promote explicit
+            // `**bold**` runs inside headings to BOLD so `# **Heading**` pops.
+            for (_, style) in &mut parsed.highlights {
+                if style.font_weight == Some(FontWeight::MEDIUM) {
+                    style.font_weight = Some(FontWeight::BOLD);
+                }
+            }
+            let size = if natural_wrap {
+                match level {
+                    1 => 30.0,
+                    2 => 24.0,
+                    3 => 20.0,
+                    4 => 17.5,
+                    5 => 15.5,
+                    _ => font_size,
+                }
+            } else {
+                match level {
+                    1 => 26.0,
+                    2 => 22.0,
+                    3 => 19.0,
+                    4 => 16.5,
+                    _ => font_size,
+                }
             };
             let mut el = div()
                 .w_full()
                 .font_family(font_family)
                 .text_size(px(size))
+                .line_height(gpui::relative(1.25))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgba(t.text_primary));
             if natural_wrap {
-                el = el.min_h(px(row_height)).py(px(2.));
+                let top_pad = if level <= 2 { 6.0 } else { 3.0 };
+                el = el.min_h(px(row_height)).pt(px(top_pad)).pb(px(2.));
             } else {
                 el = el
-                    .h(px(row_height))
+                    .min_h(px(row_height.max(size * 1.25)))
                     .flex()
                     .items_center()
-                    .whitespace_nowrap()
-                    .overflow_hidden();
+                    .whitespace_nowrap();
             }
             return el.child(render_inline_element(parsed, natural_wrap, size, t)).into_any_element();
         }
@@ -1350,8 +1369,8 @@ pub fn render_markdown_wrapped_row(
                 None => (0.0, if checked { 1.0 } else { 0.0 }),
             };
             let unchecked_bg = lerp_rgb(t.bg_sunken, t.bg_active, hover_k);
-            let bg_col = lerp_rgb(unchecked_bg, t.accent_fill, check_k);
-            let border_col = lerp_rgb(t.border_strong, t.accent_fill, check_k);
+            let bg_col = lerp_rgb(unchecked_bg, t.accent, check_k);
+            let border_col = lerp_rgb(t.border_strong, t.accent, check_k);
             let mut box_el = div()
                 .w(px(15.))
                 .h(px(15.))
@@ -1372,7 +1391,7 @@ pub fn render_markdown_wrapped_row(
                         .w(px(11.))
                         .h(px(11.))
                         .opacity(check_k)
-                        .text_color(rgba(t.accent_strong)),
+                        .text_color(rgba(0x1c1c19ff)),
                 );
             }
             if let Some(props) = task_checkbox {

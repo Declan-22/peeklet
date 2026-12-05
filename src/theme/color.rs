@@ -37,14 +37,8 @@ pub struct Palette {
     pub text_faint: u32,
 
     // Accent & selection
-    /// Quiet tinted accent for active button backgrounds and soft highlights.
-    pub accent_subtle: u32,
-    /// Soft pastel accent fill for checked todo boxes and filled pills.
-    pub accent_fill: u32,
-    /// Main readable accent for syntax highlighting, links, and indicators.
+    /// Unified highlight accent (`#E4EE71`) used across selections, badges, and active controls.
     pub accent: u32,
-    /// Deep high-contrast accent ink (e.g. checkmark inside `accent_fill`).
-    pub accent_strong: u32,
     pub selection: u32,
 
     // Status
@@ -90,11 +84,8 @@ pub const LIGHT: Palette = {
         text_muted: N10,
         text_faint: N9,
 
-        accent_subtle: 0xecf3fcff, // oklch(0.960 0.018 252) — #ECF3FC (quiet tint bg)
-        accent_fill: 0xa9d0fbff,   // oklch(0.844 0.073 251) — #A9D0FB (pastel fill)
-        accent: 0x3b76c4ff,        // oklch(0.560 0.130 255) — #3B76C4 (main readable accent)
-        accent_strong: 0x071c47ff, // oklch(0.241 0.085 262) — #071C47 (deep accent ink)
-        selection: 0xa9d0fb55,
+        accent: 0xb8cb00ff,    // #B8CB00 light mode chartreuse accent
+        selection: 0xb8cb0099, // #B8CB00 highlighter selection
 
         success: 0x5d8758ff, // oklch(0.580 0.085 142)
         warning: 0xb58531ff, // oklch(0.650 0.115 78)
@@ -138,11 +129,8 @@ pub const DARK: Palette = {
         text_muted: N10,
         text_faint: N9,
 
-        accent_subtle: 0x1f2a38ff, // oklch(0.275 0.032 252) — #1F2A38 (quiet tint bg)
-        accent_fill: 0x8fbff3ff,   // oklch(0.790 0.090 251) — #8FBFF3 (pastel fill)
-        accent: 0x74a9ebff,        // oklch(0.720 0.115 253) — #74A9EB (main readable accent)
-        accent_strong: 0x03163aff, // oklch(0.210 0.075 261) — #03163A (deep accent ink)
-        selection: 0x8fbff338,
+        accent: 0xd3e500ff,    // #D3E500 dark mode chartreuse accent
+        selection: 0xd3e50044, // #D3E500 highlighter selection on dark canvas
 
         success: 0x86b281ff, // oklch(0.720 0.085 142)
         warning: 0xd7a85bff, // oklch(0.760 0.110 78)

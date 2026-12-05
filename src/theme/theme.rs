@@ -1,15 +1,26 @@
 use super::color::{self, Palette};
 use gpui::{BoxShadow, FontWeight, Point, px, rgba};
 
-pub const FONT_UI: &str = "Google Sans Flex";
+pub const FONT_UI: &str = "Geist";
 pub const FONT_MONO: &str = "Paper Mono";
-pub const FONT_SERIF: &str = "Geist Serif";
+pub const FONT_SERIF: &str = "Libre Baskerville";
 // Default face for previewed text (overridable per file type).
-pub const FONT_TEXT: &str = "Google Sans Flex";
+pub const FONT_TEXT: &str = "Geist";
 
 /// Standard UI label weight for tabs and panel chrome (Google Sans Flex
 /// renders cleanly at regular weight; use MEDIUM for headings/emphasis).
 pub const WEIGHT_MEDIUM: FontWeight = FontWeight::NORMAL;
+
+/// Consistent corner radius scale across all Peeklet chrome, menus, cards, and controls.
+/// Built around tabs (`8px`) and `dropdown.rs` (`10px` outer / `4px` padding / `8px` items).
+pub const RADIUS_SM: f32 = 6.0;
+pub const RADIUS_MD: f32 = 8.0;
+pub const RADIUS_LG: f32 = 10.0;
+pub const RADIUS_XL: f32 = 12.0;
+
+/// Consistent container padding tokens.
+pub const PAD_MENU: f32 = 4.0;
+pub const PAD_CARD: f32 = 8.0;
 
 // Fades an RGBA color's alpha byte in from transparent (0xRRGGBBAA colors).
 pub fn fade_in(color: u32, k: f32) -> u32 {
@@ -64,10 +75,7 @@ pub struct Theme {
     pub text_faint: u32,
 
     // Accent & selection
-    pub accent_subtle: u32,
-    pub accent_fill: u32,
     pub accent: u32,
-    pub accent_strong: u32,
     pub selection: u32,
 
     // Status
@@ -98,10 +106,7 @@ impl Theme {
             text_muted: p.text_muted,
             text_faint: p.text_faint,
 
-            accent_subtle: p.accent_subtle,
-            accent_fill: p.accent_fill,
             accent: p.accent,
-            accent_strong: p.accent_strong,
             selection: p.selection,
 
             success: p.success,

@@ -12,7 +12,9 @@ use gpui::{
 use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::ink;
 use super::media_io::PdfColorPreset;
-use super::panels::{ICON_BOOKMARKS, ICON_FILES, ICON_HISTORY, ICON_PDF, PanelKind};
+use super::panels::{
+    ICON_BOOKMARKS, ICON_CAMERA_RAW, ICON_FILES, ICON_HISTORY, ICON_PDF, PanelKind,
+};
 use super::root::{INK_PALETTE, INK_SIZE_MIN, MarkdownViewMode, RootView, Tab};
 use super::tooltip::render_anchored_tooltip;
 use crate::theme::{WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
@@ -1578,7 +1580,7 @@ const TOOLBAR_ICON_SHAPES: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" w
 
 const TOOLBAR_ICON_CROP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
-	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
+	<g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5">
 		<path d="M6 2v14a2 2 0 0 0 2 2h14" />
 		<path d="M18 22V8a2 2 0 0 0-2-2H2" />
 	</g>
@@ -1833,9 +1835,9 @@ fn render_global_search_toolbar(
             .flex()
             .items_center()
             .justify_center()
-            .rounded(rem(5.))
+            .rounded(rem(6.))
             .cursor_pointer()
-            .bg(rgba(if active { t.accent_subtle } else { 0x00000000 }))
+            .bg(rgba(if active { with_alpha(t.accent, 0.35) } else { 0x00000000 }))
             .when(!active, |d| d.hover(|s| s.bg(rgba(t.bg_hover))))
             .on_hover(move |hovered, _, cx| {
                 let _ = r_hover.update(cx, |root, cx| {
@@ -1896,7 +1898,7 @@ fn render_global_search_toolbar(
         .h(rem(26.))
         .pl(rem(8.))
         .pr(rem(3.))
-        .rounded(rem(7.))
+        .rounded(rem(8.))
         .bg(rgba(t.bg_canvas))
         .border_1()
         .border_color(rgba(t.border_subtle))
@@ -2127,7 +2129,7 @@ fn render_global_search_toolbar(
                         .min_w(rem(120.))
                         .h(rem(24.))
                         .px(rem(8.))
-                        .rounded(rem(7.))
+                        .rounded(rem(8.))
                         .bg(rgba(t.bg_canvas))
                         .border_1()
                         .border_color(rgba(t.border_subtle))
@@ -2277,6 +2279,7 @@ impl gpui::RenderOnce for Toolbar {
                 (
                     p.diff.lines_added,
                     p.diff.lines_removed,
+                    p.pdf_diff.as_ref().map(|d| d.moved).unwrap_or(0),
                     p.changed_line_indices.len(),
                 )
             })
@@ -2468,10 +2471,16 @@ impl gpui::RenderOnce for Toolbar {
             .gap(rem(4.))
             .px(rem(8.));
 
-        if let Some((added, removed, change_count)) = history_diff_info {
+        if let Some((added, removed, moved, change_count)) = history_diff_info {
             let is_dark = crate::theme::mode(cx) == crate::theme::ThemeMode::Dark;
             let green_fg = if is_dark { 0x86efacff_u32 } else { 0x15803dff_u32 };
             let red_fg = if is_dark { 0xfca5a5ff_u32 } else { 0xb91c1cff_u32 };
+            let yellow_fg = if is_dark { 0xfbbf24ff_u32 } else { 0xb45309ff_u32 };
+            const TOOLBAR_ICON_PDF_MOVED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24"><path d="M0 0h24v24H0z" fill="none"/><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 3v18M6 3l4 4M6 3L2 7m16 14V3m0 18l4-4m-4 4l-4-4"/></svg>"#;
+            let restore_fade = shell_fade(&self.root, cx, "toolbar-history-restore");
+            let restore_bg = lerp_rgb(t.bg_elevated, t.bg_sunken, restore_fade);
+            let restore_border = lerp_rgb(t.border_subtle, t.border_color, restore_fade);
+            let root_restore_hover = root.clone();
             let view_h = (window.viewport_size().height.as_f32() - TOP_BAR_HEIGHT - TOOLBAR_HEIGHT - BOTTOM_BAR_HEIGHT).max(80.0);
             let root_restore = root.clone();
             let root_prev = root.clone();
@@ -2491,7 +2500,7 @@ impl gpui::RenderOnce for Toolbar {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(rem(7.))
+                    .rounded(rem(8.))
                     .when(enabled, |d| {
                         d.cursor_pointer().hover(|s| s.bg(rgba(t.bg_hover)))
                     })
@@ -2546,16 +2555,28 @@ impl gpui::RenderOnce for Toolbar {
                             .id("toolbar-history-restore")
                             .h(rem(24.))
                             .px(rem(10.))
-                            .rounded(rem(7.))
-                            .bg(rgba(t.accent))
+                            .pb(px(1.))
+                            .rounded(rem(8.))
+                            .bg(rgba(restore_bg))
+                            .border_1()
+                            .border_color(rgba(restore_border))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_xs()
+                            .line_height(gpui::relative(1.0))
                             .font_weight(WEIGHT_MEDIUM)
-                            .text_color(rgba(0xffffffff))
+                            .text_color(rgba(t.text_primary))
                             .cursor_pointer()
-                            .hover(|s| s.opacity(0.9))
+                            .on_hover(move |hovered, _, cx| {
+                                let _ = root_restore_hover.update(cx, |root, cx| {
+                                    root.animate_fade(
+                                        "toolbar-history-restore",
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        cx,
+                                    );
+                                });
+                            })
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 let _ = root_restore.update(cx, |root, cx| {
                                     root.restore_history_preview(cx);
@@ -2578,13 +2599,13 @@ impl gpui::RenderOnce for Toolbar {
                         1,
                         root_next,
                     ))
-                    .when(added > 0 || removed > 0, |row| {
+                    .when(added > 0 || removed > 0 || moved > 0, |row| {
                         row.child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(rem(5.))
+                                .gap(rem(6.))
                                 .pl(rem(4.))
                                 .font_family(crate::theme::FONT_MONO)
                                 .text_xs()
@@ -2601,6 +2622,24 @@ impl gpui::RenderOnce for Toolbar {
                                         div()
                                             .text_color(rgba(red_fg))
                                             .child(format!("-{removed}")),
+                                    )
+                                })
+                                .when(moved > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(rem(3.))
+                                            .text_color(rgba(yellow_fg))
+                                            .child(
+                                                svg()
+                                                    .data(TOOLBAR_ICON_PDF_MOVED)
+                                                    .w(rem(12.))
+                                                    .h(rem(12.))
+                                                    .text_color(rgba(yellow_fg)),
+                                            )
+                                            .child(format!("{moved}")),
                                     )
                                 }),
                         )
@@ -2964,15 +3003,17 @@ impl gpui::RenderOnce for Toolbar {
                                 .id("toolbar-crop-cancel")
                                 .h(rem(24.))
                                 .px(rem(10.))
+                                .pb(px(2.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .rounded(rem(7.))
+                                .rounded(rem(8.))
                                 .border_1()
                                 .border_color(rgba(t.border_color))
                                 .bg(rgba(t.bg_canvas))
-                                .text_xs()
-                                .font_weight(WEIGHT_MEDIUM)
+                                .text_size(rem(13.))
+                                .line_height(gpui::relative(1.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(rgba(t.text_secondary))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgba(t.bg_hover)).text_color(rgba(t.text_primary)))
@@ -2989,16 +3030,18 @@ impl gpui::RenderOnce for Toolbar {
                                 .id("toolbar-crop-save")
                                 .h(rem(24.))
                                 .px(rem(10.))
+                                .pb(px(2.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .rounded(rem(7.))
+                                .rounded(rem(8.))
                                 .border_1()
-                                .border_color(rgba(t.accent))
-                                .bg(rgba(t.accent_subtle))
-                                .text_xs()
-                                .font_weight(WEIGHT_MEDIUM)
-                                .text_color(rgba(t.accent))
+                                .border_color(rgba(t.border_color))
+                                .bg(rgba(t.accent))
+                                .text_size(rem(13.))
+                                .line_height(gpui::relative(1.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgba(0xffffffff))
                                 .cursor_pointer()
                                 .hover(|s| s.opacity(0.9))
                                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -3764,9 +3807,9 @@ impl gpui::RenderOnce for Toolbar {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(rem(5.))
+                    .rounded(rem(6.))
                     .cursor_pointer()
-                    .bg(rgba(if active { t.accent_subtle } else { 0x00000000 }))
+                    .bg(rgba(if active { with_alpha(t.accent, 0.35) } else { 0x00000000 }))
                     .when(!active, |d| d.hover(|s| s.bg(rgba(t.bg_hover))))
                     .on_hover(move |hovered, _, cx| {
                         let _ = r_hover.update(cx, |root, cx| {
@@ -3824,7 +3867,7 @@ impl gpui::RenderOnce for Toolbar {
                 .h(rem(26.))
                 .pl(rem(8.))
                 .pr(rem(3.))
-                .rounded(rem(7.))
+                .rounded(rem(8.))
                 .bg(rgba(t.bg_canvas))
                 .border_1()
                 .border_color(rgba(t.border_subtle))
@@ -4043,7 +4086,7 @@ impl gpui::RenderOnce for Toolbar {
                                 .min_w(rem(120.))
                                 .h(rem(24.))
                                 .px(rem(8.))
-                                .rounded(rem(7.))
+                                .rounded(rem(8.))
                                 .bg(rgba(t.bg_canvas))
                                 .border_1()
                                 .border_color(rgba(t.border_subtle))
@@ -4355,7 +4398,7 @@ fn ink_settings_popup(
                 .top(rem(1.0 + INK_SLIDER_PADDING))
                 .bottom(rem(1.0 + INK_SLIDER_PADDING))
                 .w(rem((toggle_x - 2.0 - track_left).max(0.0)))
-                .rounded(rem(5.))
+                .rounded(rem(6.))
                 .bg(rgba(t.border_color)),
         )
         // The handle, with a wider area around it to grab.
@@ -4427,7 +4470,7 @@ fn ink_settings_popup(
                 div()
                     .w_full()
                     .h_full()
-                    .rounded(rem(5.))
+                    .rounded(rem(6.))
                     .border_1()
                     .border_color(rgba(chip_border))
                     .bg(rgba((value << 8) | 0xff)),
@@ -4558,7 +4601,7 @@ fn ink_settings_popup(
             .bg(rgba(t.bg_canvas))
             .border_1()
             .border_color(rgba(t.border_color))
-            .rounded(rem(12.))
+            .rounded(rem(10.))
             .shadow(vec![t.shadow_lg()])
             .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
             .child(preview_panel)
@@ -4584,7 +4627,7 @@ fn pdf_colors_popup(
             div()
                 .w_full()
                 .h_full()
-                .rounded(rem(5.))
+                .rounded(rem(6.))
                 .overflow_hidden()
                 .border_1()
                 .border_color(rgba(t.border_strong))
@@ -4596,7 +4639,7 @@ fn pdf_colors_popup(
             div()
                 .w_full()
                 .h_full()
-                .rounded(rem(5.))
+                .rounded(rem(6.))
                 .border_1()
                 .border_color(rgba(chip_border))
                 .bg(rgba((preset.chip_rgb() << 8) | 0xff))
@@ -4647,7 +4690,7 @@ fn pdf_colors_popup(
             .bg(rgba(t.bg_canvas))
             .border_1()
             .border_color(rgba(t.border_color))
-            .rounded(rem(12.))
+            .rounded(rem(10.))
             .shadow(vec![t.shadow_lg()])
             .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
             .child(grid),
@@ -4722,7 +4765,9 @@ impl gpui::RenderOnce for SidebarBottomBar {
             bookmarks_active,
             history_active,
             pdf_active,
+            raw_active,
             is_pdf,
+            is_image,
             toggle_pos,
             tooltip_display,
             tooltip_progress,
@@ -4736,24 +4781,31 @@ impl gpui::RenderOnce for SidebarBottomBar {
                     s.panel_visible(PanelKind::Bookmarks),
                     s.panel_visible(PanelKind::History),
                     s.panel_visible(PanelKind::PdfPages),
+                    s.panel_visible(PanelKind::CameraRaw),
                     s.active_is_pdf(),
+                    s.active_is_image(),
                     s.sidebar_toggle_pos,
                     s.toolbar_tooltip_display,
                     s.toolbar_tooltip_progress,
                 )
             })
-            .unwrap_or((false, false, false, false, false, 0.0, None, 0.0));
+            .unwrap_or((false, false, false, false, false, false, false, 0.0, None, 0.0));
 
         const TRACK_PAD: f32 = 1.0;
         const BTN_SIZE: f32 = 21.0;
         const BTN_GAP: f32 = 2.0;
         const STEP: f32 = BTN_SIZE + BTN_GAP;
-        let max_idx = if is_pdf { 3.0 } else { 2.0 };
+        let has_extra = is_pdf || is_image;
+        let max_idx = if has_extra { 3.0 } else { 2.0 };
         let slide_pos = toggle_pos.clamp(0.0, max_idx);
-        let has_active =
-            files_active || bookmarks_active || history_active || (is_pdf && pdf_active);
+        let has_active = files_active
+            || bookmarks_active
+            || history_active
+            || (is_pdf && pdf_active)
+            || (is_image && raw_active);
 
-        let panel_btn = |id: &'static str,
+        let panel_btn = |slot_idx: usize,
+                         id: &'static str,
                          label: &'static str,
                          icon: &'static [u8],
                          icon_size: f32,
@@ -4779,7 +4831,7 @@ impl gpui::RenderOnce for SidebarBottomBar {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(rem(5.))
+                .rounded(rem(6.))
                 .cursor_pointer()
                 .on_hover(move |hovered, _, cx| {
                     let _ = root_hover.update(cx, |root, cx| {
@@ -4805,37 +4857,40 @@ impl gpui::RenderOnce for SidebarBottomBar {
                         .h(rem(icon_size))
                         .text_color(rgba(icon_color)),
                 );
-            let mut wrap = div().relative().child(btn);
+            let mut wrap = div()
+                .absolute()
+                .top_0()
+                .left(rem(slot_idx as f32 * STEP))
+                .w(rem(BTN_SIZE))
+                .h(rem(BTN_SIZE))
+                .child(btn);
             if tooltip_display == Some(id) && tooltip_progress > 0.005 {
                 wrap = wrap.child(render_anchored_tooltip(label, None, tooltip_progress, &t));
             }
             wrap
         };
 
-        let switcher = div()
+        let btn_count = if has_extra { 4.0 } else { 3.0 };
+        let inner_w = btn_count * BTN_SIZE + (btn_count - 1.0) * BTN_GAP;
+
+        let inner_track = div()
             .relative()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(rem(BTN_GAP))
-            .p(rem(TRACK_PAD))
-            .rounded(rem(6.))
-            .bg(rgba(t.bg_sunken))
-            .border_1()
-            .border_color(rgba(t.border_color))
+            .w(rem(inner_w))
+            .h(rem(BTN_SIZE))
             .when(has_active, |track| {
                 track.child(
                     div()
                         .absolute()
-                        .top(rem(TRACK_PAD))
-                        .left(rem(TRACK_PAD + slide_pos * STEP))
+                        .top_0()
+                        .left(rem(slide_pos * STEP))
                         .w(rem(BTN_SIZE))
                         .h(rem(BTN_SIZE))
-                        .rounded(rem(5.))
+                        .rounded(rem(6.))
                         .bg(rgba(t.bg_elevated)),
                 )
             })
             .child(panel_btn(
+                0,
                 "sidebar-files-toggle",
                 "Explorer",
                 ICON_FILES,
@@ -4844,6 +4899,7 @@ impl gpui::RenderOnce for SidebarBottomBar {
                 PanelKind::Files,
             ))
             .child(panel_btn(
+                1,
                 "sidebar-bookmarks-toggle",
                 "Bookmarks",
                 ICON_BOOKMARKS,
@@ -4852,6 +4908,7 @@ impl gpui::RenderOnce for SidebarBottomBar {
                 PanelKind::Bookmarks,
             ))
             .child(panel_btn(
+                2,
                 "sidebar-history-toggle",
                 "Version History",
                 ICON_HISTORY,
@@ -4861,6 +4918,7 @@ impl gpui::RenderOnce for SidebarBottomBar {
             ))
             .when(is_pdf, |track| {
                 track.child(panel_btn(
+                    3,
                     "sidebar-pdf-toggle",
                     "Pages",
                     ICON_PDF,
@@ -4868,7 +4926,26 @@ impl gpui::RenderOnce for SidebarBottomBar {
                     pdf_active,
                     PanelKind::PdfPages,
                 ))
+            })
+            .when(is_image, |track| {
+                track.child(panel_btn(
+                    3,
+                    "sidebar-raw-toggle",
+                    "Camera Raw",
+                    ICON_CAMERA_RAW,
+                    15.0,
+                    raw_active,
+                    PanelKind::CameraRaw,
+                ))
             });
+
+        let switcher = div()
+            .p(rem(TRACK_PAD))
+            .rounded(rem(6.))
+            .bg(rgba(t.bg_sunken))
+            .border_1()
+            .border_color(rgba(t.border_color))
+            .child(inner_track);
 
         let root_bar_hover = self.root.clone();
         div()

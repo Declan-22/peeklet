@@ -13,12 +13,26 @@ use gpui::{
 use super::chrome::{TOOLBAR_HEIGHT, TOP_BAR_HEIGHT};
 use super::ink::{self, InkStroke};
 use super::media_io::{
-    InkRenderCache, MAX_CACHED_INK_VERTICES, PdfDocState, PdfTextSpan, build_ink_groups,
-    copy_image_to_system_clipboard, crop_and_bake_image, file_name_of, fill_ink_groups,
-    image_crop_bounds, load_image_asset, load_pdf_summary, render_pdf_page, render_pdf_thumbnail,
+    ImageAdjustments, InkRenderCache, MAX_CACHED_INK_VERTICES, PdfDocState, PdfTextSpan,
+    RawSliderField, build_ink_groups, copy_image_to_system_clipboard, crop_and_bake_image,
+    file_name_of, fill_ink_groups, image_crop_bounds, insert_pdf_pages_from_bytes,
+    load_image_asset, load_image_proxy, load_pdf_summary, load_pdf_summary_from_bytes,
+    pdf_page_diff_counts, render_adjusted_image_preview, render_pdf_page, render_pdf_thumbnail,
     save_image_copy_as, save_reordered_pdf_bytes,
 };
-use super::root::{PdfPageReorderDrag, RootView};
+use super::root::{PdfPageClipboard, PdfPageReorderDrag, RootView};
+
+const ICON_PDF_MOVE_UP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24"><path d="M0 0h24v24H0z" fill="none"/><g fill="none"><path fill="currentColor" d="M12.742 20a.75.75 0 0 1-1.5 0zm-1.5-15.5a.75.75 0 0 1 1.5 0zm.75 15.5h-.75V4.5h1.5V20z"/><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6.992 9c.983-1.011 3.6-5 5-5s4.017 3.989 5 5"/></g></svg>"#;
+
+const ICON_PDF_MOVE_DOWN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24"><path d="M0 0h24v24H0z" fill="none"/><g fill="none"><path fill="currentColor" d="M12.742 4a.75.75 0 0 0-1.5 0zm-1.5 15.5a.75.75 0 0 0 1.5 0zm.75-15.5h-.75v15.5h1.5V4z"/><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6.992 15c.983 1.011 3.6 5 5 5s4.017-3.989 5-5"/></g></svg>"#;
+
+const ICON_PDF_COPY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24"><path d="M0 0h24v24H0z" fill="none"/><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M7.5 14.5c0-3.3 0-4.95 1.025-5.975S11.2 7.5 14.5 7.5s4.95 0 5.975 1.025S21.5 11.2 21.5 14.5s0 4.95-1.025 5.975S17.8 21.5 14.5 21.5s-4.95 0-5.975-1.025S7.5 17.8 7.5 14.5"/><path d="M7.5 16.5c-1.396 0-2.095 0-2.656-.196a3.5 3.5 0 0 1-2.148-2.148C2.5 13.595 2.5 12.896 2.5 11.5v-2c0-3.3 0-4.95 1.025-5.975S6.2 2.5 9.5 2.5h2c1.396 0 2.095 0 2.656.196a3.5 3.5 0 0 1 2.148 2.148c.196.561.196 1.26.196 2.656"/></g></svg>"#;
+
+const ICON_PDF_DUPLICATE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24"><path d="M0 0h24v24H0z" fill="none"/><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 0 1-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75a9 9 0 0 1 1.5.124m7.5 10.376h3.375c.621 0 1.125-.504 1.125-1.125V11.25c0-4.46-3.243-8.161-7.5-8.876a9 9 0 0 0-1.5-.124H9.375c-.621 0-1.125.504-1.125 1.125v3.5m7.5 10.375H9.375a1.125 1.125 0 0 1-1.125-1.125v-9.25m12 6.625v-1.875a3.375 3.375 0 0 0-3.375-3.375h-1.5a1.125 1.125 0 0 1-1.125-1.125v-1.5a3.375 3.375 0 0 0-3.375-3.375H9.75"/></svg>"#;
+
+const ICON_PDF_DELETE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24"><path d="M0 0h24v24H0z" fill="none"/><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M4 11.995v2.545c0 3.247 0 4.87.886 5.97q.27.334.603.603C6.59 22 8.211 22 11.456 22c.705 0 1.058 0 1.381-.114q.1-.036.197-.082c.31-.148.559-.397 1.058-.896l4.736-4.74c.579-.578.867-.867 1.02-1.235c.152-.367.152-.776.152-1.594V9.994c0-3.773 0-5.66-1.172-6.832c-.93-.932-2.314-1.123-4.736-1.162M13 21.5V21c0-2.83 0-4.245.879-5.124c.878-.88 2.293-.88 5.121-.88h.5M11 9L4 2m7 0L4 9"/></svg>"#;
+
+const ICON_PDF_PASTE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24"><path d="M0 0h24v24H0z" fill="none"/><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect width="6" height="4" x="9" y="3" rx="1"/></g></svg>"#;
 
 #[derive(Clone, Debug)]
 pub(super) struct PdfSelection {
@@ -178,6 +192,13 @@ pub(crate) struct PdfVisibleThumb {
     pub thumb_w: f32,
     pub thumb_h: f32,
     pub image: Option<std::sync::Arc<gpui::RenderImage>>,
+    pub is_selected: bool,
+    /// True ONLY for the single card (or bunched deck) currently being dragged.
+    pub is_dragged: bool,
+    /// When `> 1`, this card represents the bunched deck of cards being dragged.
+    pub deck_count: usize,
+    /// Up to 2 background thumbnail images shown fanned behind the deck card.
+    pub deck_back_images: Vec<Option<std::sync::Arc<gpui::RenderImage>>>,
 }
 
 fn ordered_pdf_sizes(doc: &PdfDocState) -> Vec<(f32, f32)> {
@@ -194,15 +215,8 @@ fn parse_persisted_pdf_order(raw: &str, count: usize) -> Option<Vec<usize>> {
         .filter(|s| !s.is_empty())
         .map(|s| s.parse::<usize>().ok())
         .collect::<Option<Vec<_>>>()?;
-    if parsed.len() != count {
+    if parsed.is_empty() || parsed.iter().any(|&idx| idx >= count) {
         return None;
-    }
-    let mut seen = vec![false; count];
-    for &idx in &parsed {
-        if idx >= count || seen[idx] {
-            return None;
-        }
-        seen[idx] = true;
     }
     Some(parsed)
 }
@@ -313,7 +327,7 @@ impl RootView {
         let is_dirty = self
             .pdf_docs
             .get(path)
-            .is_some_and(|d| d.page_order != d.saved_page_order);
+            .is_some_and(|d| d.page_order != d.saved_page_order || d.saved_bytes_dirty);
         let tab_ids: Vec<usize> = self
             .tabs
             .iter()
@@ -355,7 +369,12 @@ impl RootView {
         };
         let cur = std::mem::replace(&mut doc.page_order, prev);
         doc.order_redo.push(cur);
-        doc.active_page = doc.active_page.min(doc.page_order.len().saturating_sub(1));
+        let max_slot = doc.page_order.len().saturating_sub(1);
+        doc.active_page = doc.active_page.min(max_slot);
+        doc.selected_pages.retain(|&s| s <= max_slot);
+        if doc.selected_pages.is_empty() && !doc.page_order.is_empty() {
+            doc.selected_pages.insert(doc.active_page);
+        }
         self.pdf_selection = None;
         self.sync_pdf_dirty(&path);
         true
@@ -373,7 +392,12 @@ impl RootView {
         };
         let cur = std::mem::replace(&mut doc.page_order, next);
         doc.order_undo.push(cur);
-        doc.active_page = doc.active_page.min(doc.page_order.len().saturating_sub(1));
+        let max_slot = doc.page_order.len().saturating_sub(1);
+        doc.active_page = doc.active_page.min(max_slot);
+        doc.selected_pages.retain(|&s| s <= max_slot);
+        if doc.selected_pages.is_empty() && !doc.page_order.is_empty() {
+            doc.selected_pages.insert(doc.active_page);
+        }
         self.pdf_selection = None;
         self.sync_pdf_dirty(&path);
         true
@@ -388,9 +412,35 @@ impl RootView {
             return;
         };
         if let Ok(reordered) = save_reordered_pdf_bytes(&bytes, &order) {
+            let prev_disk = std::fs::read(path).ok();
+            // Capture pre-save on-disk PDF as "Original" baseline if no history exists yet.
+            if !self.history.has_versions(path) {
+                if let Some(ref orig_disk) = prev_disk {
+                    if orig_disk != &reordered {
+                        let now = chrono::Local::now().timestamp();
+                        self.history.record_pdf_save_at(
+                            path,
+                            orig_disk,
+                            Some("Original"),
+                            0,
+                            0,
+                            0,
+                            now - 1,
+                        );
+                    }
+                }
+            }
             if std::fs::write(path, &reordered).is_ok() {
+                let (added, removed, moved) = prev_disk
+                    .as_deref()
+                    .map(|prev| pdf_page_diff_counts(prev, &reordered))
+                    .unwrap_or((0, 0, 0));
+                self.history
+                    .record_pdf_save(path, &reordered, None, added, removed, moved);
+
                 if let Some(doc) = self.pdf_docs.get_mut(path) {
                     doc.saved_page_order = order;
+                    doc.saved_bytes_dirty = false;
                 }
                 self.sync_pdf_dirty(path);
                 cx.notify();
@@ -438,7 +488,8 @@ impl RootView {
 
     /// Virtualized sidebar thumbnail slice: returns ONLY the thumbnails visible
     /// inside `view_h` (plus 1-page buffer above/below and the actively dragged
-    /// page if any), avoiding mounting 60+ GPU textures on every frame.
+    /// page or bunched deck of cards), avoiding mounting 60+ GPU textures on
+    /// every frame.
     pub(crate) fn pdf_visible_thumbs(
         &self,
         view_h: f32,
@@ -454,13 +505,100 @@ impl RootView {
         let scroll = doc.thumb_scroll_offset.clamp(0.0, max_scroll);
         let vis_top = scroll - 260.0;
         let vis_bot = scroll + view_h + 260.0;
-        let dragged_src = self
+
+        let active_drag = self
             .pdf_page_reorder
             .as_ref()
-            .filter(|d| d.active && d.path == path)
-            .map(|d| d.src_page);
+            .filter(|d| d.active && d.path == path);
+
+        let thumb_image = |src_page: usize| {
+            doc.thumbnails
+                .get(src_page)
+                .and_then(|p| p.as_ref().map(|r| r.image.clone()))
+                .or_else(|| doc.pages.get(&src_page).map(|r| r.image.clone()))
+        };
 
         let mut out = Vec::with_capacity(8);
+
+        // Multi-page deck-of-cards drag layout (2+ pages selected).
+        if let Some(drag) = active_drag.filter(|d| d.dragged_slots.len() > 1) {
+            // While dragging (single or multi-select), lay out non-dragged pages
+            // with the dragged card / bunched deck inserted at `drag.insert_idx`.
+            let remaining: Vec<(usize, usize)> = doc
+                .page_order
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(slot, _)| !drag.dragged_slots.contains(slot))
+                .collect();
+
+            let (deck_pt_w, deck_pt_h) = doc
+                .page_sizes
+                .get(drag.src_page)
+                .copied()
+                .unwrap_or((612.0, 792.0));
+            let (deck_w, deck_h, deck_card_h) = pdf_thumb_card_dims(deck_pt_w, deck_pt_h);
+            let deck_back_images: Vec<Option<std::sync::Arc<gpui::RenderImage>>> = drag
+                .dragged_srcs
+                .iter()
+                .copied()
+                .filter(|&s| s != drag.src_page)
+                .take(2)
+                .map(thumb_image)
+                .collect();
+
+            let mut y = PDF_THUMB_TOP_PAD;
+            let mut visual_slot = 0usize;
+            for rem_i in 0..=remaining.len() {
+                if rem_i == drag.insert_idx {
+                    out.push(PdfVisibleThumb {
+                        display_idx: drag.grab_slot,
+                        src_page: drag.src_page,
+                        y_top: y,
+                        thumb_w: deck_w,
+                        thumb_h: deck_h,
+                        image: thumb_image(drag.src_page),
+                        is_selected: true,
+                        is_dragged: true,
+                        deck_count: drag.dragged_slots.len(),
+                        deck_back_images: deck_back_images.clone(),
+                    });
+                    y += deck_card_h + PDF_THUMB_GAP;
+                    visual_slot += drag.dragged_slots.len();
+                }
+                if let Some(&(orig_slot, src_page)) = remaining.get(rem_i) {
+                    let (pt_w, pt_h) = doc
+                        .page_sizes
+                        .get(src_page)
+                        .copied()
+                        .unwrap_or((612.0, 792.0));
+                    let (thumb_w, thumb_h, card_h) = pdf_thumb_card_dims(pt_w, pt_h);
+                    let y_bot = y + card_h;
+                    if y_bot >= vis_top && y <= vis_bot {
+                        out.push(PdfVisibleThumb {
+                            display_idx: visual_slot,
+                            src_page,
+                            y_top: y,
+                            thumb_w,
+                            thumb_h,
+                            image: thumb_image(src_page),
+                            is_selected: doc.selected_pages.contains(&orig_slot),
+                            is_dragged: false,
+                            deck_count: 1,
+                            deck_back_images: Vec::new(),
+                        });
+                    }
+                    y += card_h + PDF_THUMB_GAP;
+                    visual_slot += 1;
+                }
+            }
+            return (out, doc.active_page, scroll);
+        }
+
+        let single_drag_slot = active_drag
+            .filter(|d| d.dragged_slots.len() == 1)
+            .map(|d| d.grab_slot);
+
         let mut y = PDF_THUMB_TOP_PAD;
         for (display_idx, &src_page) in doc.page_order.iter().enumerate() {
             let (pt_w, pt_h) = doc
@@ -470,19 +608,19 @@ impl RootView {
                 .unwrap_or((612.0, 792.0));
             let (thumb_w, thumb_h, card_h) = pdf_thumb_card_dims(pt_w, pt_h);
             let y_bot = y + card_h;
-            if (y_bot >= vis_top && y <= vis_bot) || dragged_src == Some(src_page) {
-                let image = doc
-                    .thumbnails
-                    .get(src_page)
-                    .and_then(|p| p.as_ref().map(|r| r.image.clone()))
-                    .or_else(|| doc.pages.get(&src_page).map(|r| r.image.clone()));
+            let is_dragged = single_drag_slot == Some(display_idx);
+            if (y_bot >= vis_top && y <= vis_bot) || is_dragged {
                 out.push(PdfVisibleThumb {
                     display_idx,
                     src_page,
                     y_top: y,
                     thumb_w,
                     thumb_h,
-                    image,
+                    image: thumb_image(src_page),
+                    is_selected: doc.selected_pages.contains(&display_idx),
+                    is_dragged,
+                    deck_count: 1,
+                    deck_back_images: Vec::new(),
                 });
             }
             y += card_h + PDF_THUMB_GAP;
@@ -492,22 +630,73 @@ impl RootView {
 
     pub(crate) fn begin_pdf_page_reorder(
         &mut self,
+        display_slot: usize,
         src_page: usize,
         y: f32,
+        shift: bool,
+        ctrl: bool,
         cx: &mut Context<Self>,
     ) {
+        self.pdf_page_context_menu = None;
         let Some(path) = self.active_pdf_path() else {
             return;
         };
-        let Some(initial_order) = self.pdf_docs.get(&path).map(|d| d.page_order.clone()) else {
+        let Some(doc) = self.pdf_docs.get_mut(&path) else {
             return;
         };
+        if display_slot >= doc.page_order.len() {
+            return;
+        }
+        // Apply immediate selection updates for Shift/Ctrl or clicking an unselected card.
+        if shift {
+            let anchor = doc.selection_anchor.unwrap_or(doc.active_page);
+            let lo = anchor.min(display_slot);
+            let hi = anchor.max(display_slot);
+            doc.selected_pages.clear();
+            for s in lo..=hi {
+                doc.selected_pages.insert(s);
+            }
+        } else if ctrl {
+            if doc.selected_pages.contains(&display_slot) {
+                if doc.selected_pages.len() > 1 {
+                    doc.selected_pages.remove(&display_slot);
+                }
+            } else {
+                doc.selected_pages.insert(display_slot);
+            }
+            doc.selection_anchor = Some(display_slot);
+        } else if !doc.selected_pages.contains(&display_slot) {
+            doc.selected_pages.clear();
+            doc.selected_pages.insert(display_slot);
+            doc.selection_anchor = Some(display_slot);
+        }
+
+        let dragged_slots: Vec<usize> = if doc.selected_pages.contains(&display_slot) {
+            doc.selected_pages.iter().copied().collect()
+        } else {
+            vec![display_slot]
+        };
+        let dragged_srcs: Vec<usize> = dragged_slots
+            .iter()
+            .filter_map(|&s| doc.page_order.get(s).copied())
+            .collect();
+        let insert_idx = (0..display_slot)
+            .filter(|s| !dragged_slots.contains(s))
+            .count();
+        let initial_order = doc.page_order.clone();
+
         self.pdf_page_reorder = Some(PdfPageReorderDrag {
             path,
+            grab_slot: display_slot,
             src_page,
+            dragged_slots,
+            dragged_srcs,
             origin_y: y,
             offset_y: 0.0,
+            insert_idx,
             active: false,
+            shift,
+            ctrl,
             initial_order,
         });
         cx.notify();
@@ -530,8 +719,11 @@ impl RootView {
         let mut swapped = false;
         let mut slide_deltas: Vec<(usize, f32)> = Vec::new();
 
-        if let Some(doc) = self.pdf_docs.get_mut(&drag.path) {
-            if let Some(mut idx) = doc.page_order.iter().position(|&p| p == drag.src_page) {
+        if drag.dragged_slots.len() == 1 {
+            // Single-page drag: swap directly in `doc.page_order` live so only
+            // the grabbed page moves and each crossed neighbor slides cleanly.
+            let mut idx = drag.grab_slot;
+            if let Some(doc) = self.pdf_docs.get_mut(&drag.path) {
                 while idx + 1 < doc.page_order.len() {
                     let neighbor_src = doc.page_order[idx + 1];
                     let (nw, nh) = doc
@@ -549,7 +741,7 @@ impl RootView {
                     } else if doc.active_page == idx + 1 {
                         doc.active_page = idx;
                     }
-                    slide_deltas.push((neighbor_src, dragged_h));
+                    slide_deltas.push((idx, dragged_h));
                     drag.origin_y += neighbor_h;
                     drag.offset_y -= neighbor_h;
                     idx += 1;
@@ -572,17 +764,71 @@ impl RootView {
                     } else if doc.active_page == idx - 1 {
                         doc.active_page = idx;
                     }
-                    slide_deltas.push((neighbor_src, -dragged_h));
+                    slide_deltas.push((idx, -dragged_h));
                     drag.origin_y -= neighbor_h;
                     drag.offset_y += neighbor_h;
                     idx -= 1;
                     swapped = true;
                 }
+                if swapped {
+                    drag.grab_slot = idx;
+                    drag.dragged_slots = vec![idx];
+                    doc.selected_pages.clear();
+                    doc.selected_pages.insert(idx);
+                    doc.selection_anchor = Some(idx);
+                }
+            }
+        } else if let Some(doc) = self.pdf_docs.get(&drag.path) {
+            let remaining: Vec<usize> = doc
+                .page_order
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(slot, _)| !drag.dragged_slots.contains(slot))
+                .map(|(_, src)| src)
+                .collect();
+
+            while drag.insert_idx < remaining.len() {
+                let neighbor_src = remaining[drag.insert_idx];
+                let (nw, nh) = doc
+                    .page_sizes
+                    .get(neighbor_src)
+                    .copied()
+                    .unwrap_or((612.0, 792.0));
+                let neighbor_h = pdf_thumb_card_dims(nw, nh).2 + PDF_THUMB_GAP;
+                if drag.offset_y <= neighbor_h * 0.5 {
+                    break;
+                }
+                slide_deltas.push((drag.insert_idx, dragged_h));
+                drag.origin_y += neighbor_h;
+                drag.offset_y -= neighbor_h;
+                drag.insert_idx += 1;
+                swapped = true;
+            }
+            while drag.insert_idx > 0 {
+                let neighbor_src = remaining[drag.insert_idx - 1];
+                let (nw, nh) = doc
+                    .page_sizes
+                    .get(neighbor_src)
+                    .copied()
+                    .unwrap_or((612.0, 792.0));
+                let neighbor_h = pdf_thumb_card_dims(nw, nh).2 + PDF_THUMB_GAP;
+                if drag.offset_y >= -neighbor_h * 0.5 {
+                    break;
+                }
+                slide_deltas.push((drag.insert_idx - 1 + drag.dragged_slots.len(), -dragged_h));
+                drag.origin_y -= neighbor_h;
+                drag.offset_y += neighbor_h;
+                drag.insert_idx -= 1;
+                swapped = true;
             }
         }
 
-        for (neighbor_src, delta) in slide_deltas {
-            *self.pdf_thumb_slide_offsets.entry(neighbor_src).or_insert(0.0) += delta;
+        for (neighbor_slot, delta) in slide_deltas {
+            *self
+                .pdf_thumb_slide_offsets
+                .entry(neighbor_slot)
+                .or_insert(0.0) += delta;
         }
         self.pdf_page_reorder = Some(drag);
         if swapped {
@@ -597,32 +843,416 @@ impl RootView {
             return;
         };
         if !drag.active {
-            // Simple click without dragging: jump directly to that page.
-            if let Some(slot) = self
-                .pdf_docs
-                .get(&drag.path)
-                .and_then(|d| d.page_order.iter().position(|&p| p == drag.src_page))
-            {
-                self.jump_to_pdf_page(slot, window, cx);
+            // Simple click without dragging: if no Shift/Ctrl, collapse selection
+            // to just this page and jump to it.
+            if !drag.shift && !drag.ctrl {
+                if let Some(doc) = self.pdf_docs.get_mut(&drag.path) {
+                    doc.selected_pages.clear();
+                    doc.selected_pages.insert(drag.grab_slot);
+                    doc.selection_anchor = Some(drag.grab_slot);
+                }
+            }
+            if !drag.ctrl {
+                self.jump_to_pdf_page(drag.grab_slot, window, cx);
+            } else {
+                cx.notify();
             }
             return;
         }
+
+        let mut changed = false;
+        let settle_slot = if drag.dragged_slots.len() == 1 {
+            // Single-page drag already updated `doc.page_order` live.
+            if let Some(doc) = self.pdf_docs.get_mut(&drag.path) {
+                if doc.page_order != drag.initial_order {
+                    doc.order_undo.push(drag.initial_order);
+                    doc.order_redo.clear();
+                    changed = true;
+                }
+            }
+            drag.grab_slot
+        } else {
+            // Multi-page drag: splice `dragged_srcs` (in original relative order)
+            // at `drag.insert_idx` within the remaining non-dragged pages.
+            let mut pos = drag.insert_idx;
+            if let Some(doc) = self.pdf_docs.get_mut(&drag.path) {
+                let mut remaining: Vec<usize> = doc
+                    .page_order
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|(slot, _)| !drag.dragged_slots.contains(slot))
+                    .map(|(_, src)| src)
+                    .collect();
+                pos = drag.insert_idx.min(remaining.len());
+                remaining.splice(pos..pos, drag.dragged_srcs.iter().copied());
+                if remaining != drag.initial_order {
+                    doc.page_order = remaining;
+                    doc.order_undo.push(drag.initial_order);
+                    doc.order_redo.clear();
+                    doc.selected_pages = (pos..pos + drag.dragged_srcs.len()).collect();
+                    doc.selection_anchor = Some(pos);
+                    doc.active_page = pos;
+                    changed = true;
+                }
+            }
+            pos
+        };
         if drag.offset_y.abs() > 0.5 {
-            *self.pdf_thumb_slide_offsets.entry(drag.src_page).or_insert(0.0) += drag.offset_y;
+            *self
+                .pdf_thumb_slide_offsets
+                .entry(settle_slot)
+                .or_insert(0.0) += drag.offset_y;
             self.animate_pdf_thumb_slides(cx);
         }
-        let changed = self
-            .pdf_docs
-            .get(&drag.path)
-            .is_some_and(|d| d.page_order != drag.initial_order);
         if changed {
-            if let Some(doc) = self.pdf_docs.get_mut(&drag.path) {
-                doc.order_undo.push(drag.initial_order);
-                doc.order_redo.clear();
-            }
+            self.pdf_selection = None;
             self.sync_pdf_dirty(&drag.path);
         }
         cx.notify();
+    }
+
+    /// Move all currently selected PDF pages up (`dir < 0`) or down (`dir > 0`)
+    /// by one slot, preserving their relative order.
+    pub(crate) fn move_selected_pdf_pages(&mut self, dir: i32, cx: &mut Context<Self>) {
+        self.pdf_page_context_menu = None;
+        let Some(path) = self.active_pdf_path() else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(doc) = self.pdf_docs.get_mut(&path) {
+            let len = doc.page_order.len();
+            if len < 2 {
+                return;
+            }
+            let selected: Vec<usize> = if doc.selected_pages.is_empty() {
+                vec![doc.active_page.min(len - 1)]
+            } else {
+                doc.selected_pages.iter().copied().filter(|&s| s < len).collect()
+            };
+            if selected.is_empty() {
+                return;
+            }
+            let initial = doc.page_order.clone();
+            let mut new_selected = std::collections::BTreeSet::new();
+            if dir < 0 {
+                if *selected.first().unwrap() == 0 {
+                    return;
+                }
+                for &slot in &selected {
+                    doc.page_order.swap(slot - 1, slot);
+                    new_selected.insert(slot - 1);
+                }
+                doc.active_page = *new_selected.iter().next().unwrap_or(&0);
+            } else {
+                if *selected.last().unwrap() + 1 >= len {
+                    return;
+                }
+                for &slot in selected.iter().rev() {
+                    doc.page_order.swap(slot, slot + 1);
+                    new_selected.insert(slot + 1);
+                }
+                doc.active_page = *new_selected.iter().next().unwrap_or(&0);
+            }
+            doc.selected_pages = new_selected;
+            doc.selection_anchor = Some(doc.active_page);
+            doc.order_undo.push(initial);
+            doc.order_redo.clear();
+            changed = true;
+        }
+        if changed {
+            self.pdf_selection = None;
+            self.sync_pdf_dirty(&path);
+            cx.notify();
+        }
+    }
+
+    /// Duplicate all currently selected PDF pages immediately after the last
+    /// selected page.
+    pub(crate) fn duplicate_selected_pdf_pages(&mut self, cx: &mut Context<Self>) {
+        self.pdf_page_context_menu = None;
+        let Some(path) = self.active_pdf_path() else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(doc) = self.pdf_docs.get_mut(&path) {
+            let len = doc.page_order.len();
+            if len == 0 {
+                return;
+            }
+            let selected: Vec<usize> = if doc.selected_pages.is_empty() {
+                vec![doc.active_page.min(len - 1)]
+            } else {
+                doc.selected_pages.iter().copied().filter(|&s| s < len).collect()
+            };
+            if selected.is_empty() {
+                return;
+            }
+            let initial = doc.page_order.clone();
+            let dup_srcs: Vec<usize> = selected.iter().map(|&s| doc.page_order[s]).collect();
+            let insert_pos = (*selected.last().unwrap() + 1).min(len);
+            doc.page_order
+                .splice(insert_pos..insert_pos, dup_srcs.iter().copied());
+            doc.selected_pages = (insert_pos..insert_pos + dup_srcs.len()).collect();
+            doc.active_page = insert_pos;
+            doc.selection_anchor = Some(insert_pos);
+            doc.order_undo.push(initial);
+            doc.order_redo.clear();
+            changed = true;
+        }
+        if changed {
+            self.pdf_selection = None;
+            self.sync_pdf_dirty(&path);
+            cx.notify();
+        }
+    }
+
+    /// Delete all currently selected PDF pages (refuses to delete the last
+    /// remaining page).
+    pub(crate) fn delete_selected_pdf_pages(&mut self, cx: &mut Context<Self>) {
+        self.pdf_page_context_menu = None;
+        let Some(path) = self.active_pdf_path() else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(doc) = self.pdf_docs.get_mut(&path) {
+            let len = doc.page_order.len();
+            let selected: std::collections::BTreeSet<usize> = if doc.selected_pages.is_empty() {
+                std::collections::BTreeSet::from([doc.active_page.min(len.saturating_sub(1))])
+            } else {
+                doc.selected_pages.iter().copied().filter(|&s| s < len).collect()
+            };
+            if selected.is_empty() || selected.len() >= len {
+                return;
+            }
+            let initial = doc.page_order.clone();
+            let first_deleted = *selected.iter().next().unwrap_or(&0);
+            let mut idx = 0usize;
+            doc.page_order.retain(|_| {
+                let keep = !selected.contains(&idx);
+                idx += 1;
+                keep
+            });
+            let next_active = first_deleted.min(doc.page_order.len().saturating_sub(1));
+            doc.active_page = next_active;
+            doc.selected_pages.clear();
+            doc.selected_pages.insert(next_active);
+            doc.selection_anchor = Some(next_active);
+            doc.order_undo.push(initial);
+            doc.order_redo.clear();
+            changed = true;
+        }
+        if changed {
+            self.pdf_selection = None;
+            self.sync_pdf_dirty(&path);
+            cx.notify();
+        }
+    }
+
+    /// Copy the currently selected PDF page(s) into the in-app cross-PDF page
+    /// clipboard.
+    pub(crate) fn copy_selected_pdf_pages(&mut self, cx: &mut Context<Self>) {
+        self.pdf_page_context_menu = None;
+        let Some(path) = self.active_pdf_path() else {
+            return;
+        };
+        let Some(doc) = self.pdf_docs.get(&path) else {
+            return;
+        };
+        let len = doc.page_order.len();
+        if len == 0 {
+            return;
+        }
+        let selected: Vec<usize> = if doc.selected_pages.is_empty() {
+            vec![doc.active_page.min(len - 1)]
+        } else {
+            doc.selected_pages.iter().copied().filter(|&s| s < len).collect()
+        };
+        let src_pages: Vec<usize> = selected.iter().map(|&s| doc.page_order[s]).collect();
+        if src_pages.is_empty() {
+            return;
+        }
+        self.pdf_page_clipboard = Some(PdfPageClipboard {
+            source_bytes: doc.bytes.clone(),
+            src_pages,
+        });
+        cx.notify();
+    }
+
+    /// Paste copied PDF page(s) immediately below the active page. Works both
+    /// within the same PDF (instant reorder splice) and across different open
+    /// PDF files (deep-copying page objects via `lopdf`).
+    pub(crate) fn paste_pdf_pages(&mut self, cx: &mut Context<Self>) {
+        self.pdf_page_context_menu = None;
+        let Some(clip) = self.pdf_page_clipboard.clone() else {
+            return;
+        };
+        if clip.src_pages.is_empty() {
+            return;
+        }
+        let Some(path) = self.active_pdf_path() else {
+            return;
+        };
+
+        // Fast path: pasting into the same PDF document (shared `Arc<Vec<u8>>`).
+        let is_same_doc = self
+            .pdf_docs
+            .get(&path)
+            .is_some_and(|d| std::sync::Arc::ptr_eq(&d.bytes, &clip.source_bytes));
+        if is_same_doc {
+            if let Some(doc) = self.pdf_docs.get_mut(&path) {
+                let initial = doc.page_order.clone();
+                let insert_pos = (doc.active_page + 1).min(doc.page_order.len());
+                doc.page_order
+                    .splice(insert_pos..insert_pos, clip.src_pages.iter().copied());
+                doc.selected_pages = (insert_pos..insert_pos + clip.src_pages.len()).collect();
+                doc.active_page = insert_pos;
+                doc.selection_anchor = Some(insert_pos);
+                doc.order_undo.push(initial);
+                doc.order_redo.clear();
+            }
+            self.pdf_selection = None;
+            self.sync_pdf_dirty(&path);
+            cx.notify();
+            return;
+        }
+
+        // Cross-PDF paste: merge source page(s) into target PDF bytes off-thread,
+        // then hot-reload the target `PdfDocState` in memory and mark dirty.
+        let Some((target_bytes, target_order, insert_after)) = self
+            .pdf_docs
+            .get(&path)
+            .map(|d| (d.bytes.clone(), d.page_order.clone(), d.active_page))
+        else {
+            return;
+        };
+        let paste_count = clip.src_pages.len();
+        let target_path = path.clone();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let merged = insert_pdf_pages_from_bytes(
+                        &target_bytes,
+                        &target_order,
+                        insert_after,
+                        &clip.source_bytes,
+                        &clip.src_pages,
+                    )
+                    .ok()?;
+                    load_pdf_summary_from_bytes(std::sync::Arc::new(merged))
+                })
+                .await;
+
+            let Some(summary) = result else {
+                return;
+            };
+            let _ = this.update(cx, |root, cx| {
+                let page_count = summary.page_sizes.len();
+                let new_order: Vec<usize> = (0..page_count).collect();
+                let insert_pos = (insert_after + 1).min(page_count.saturating_sub(1));
+                let sel_end = (insert_pos + paste_count).min(page_count);
+                if let Some(doc) = root.pdf_docs.get_mut(&target_path) {
+                    for (_, p) in doc.pages.drain() {
+                        doc.evicted_images.push(p.image);
+                    }
+                    for thumb in doc.thumbnails.drain(..) {
+                        if let Some(t) = thumb {
+                            doc.evicted_images.push(t.image);
+                        }
+                    }
+                    doc.meta = summary.meta;
+                    doc.bytes = summary.bytes;
+                    doc.page_sizes = summary.page_sizes;
+                    doc.page_texts = summary.page_texts;
+                    doc.pending_pages.clear();
+                    doc.thumbnails = vec![None; page_count];
+                    doc.thumbs_loading = false;
+                    doc.page_order = new_order;
+                    doc.order_undo.clear();
+                    doc.order_redo.clear();
+                    doc.active_page = insert_pos;
+                    doc.selected_pages = (insert_pos..sel_end).collect();
+                    doc.selection_anchor = Some(insert_pos);
+                    doc.saved_bytes_dirty = true;
+                }
+                root.pdf_selection = None;
+                root.sync_pdf_dirty(&target_path);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn select_all_pdf_pages(&mut self, cx: &mut Context<Self>) {
+        self.pdf_page_context_menu = None;
+        let Some(path) = self.active_pdf_path() else {
+            return;
+        };
+        if let Some(doc) = self.pdf_docs.get_mut(&path) {
+            let len = doc.page_order.len();
+            doc.selected_pages = (0..len).collect();
+            if len > 0 {
+                doc.selection_anchor = Some(0);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_pdf_page_context_menu(
+        &mut self,
+        path: String,
+        display_slot: Option<usize>,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        // Right-clicking an unselected page selects just that page;
+        // right-clicking a page already in a multi-selection keeps the group.
+        if let Some(slot) = display_slot {
+            if let Some(doc) = self.pdf_docs.get_mut(&path) {
+                if !doc.selected_pages.contains(&slot) {
+                    doc.selected_pages.clear();
+                    doc.selected_pages.insert(slot);
+                    doc.selection_anchor = Some(slot);
+                    doc.active_page = slot;
+                }
+            }
+        }
+        self.pdf_page_context_menu = Some((path, display_slot, x, y));
+        self.pdf_page_context_menu_progress = 0.0;
+        cx.notify();
+
+        let start = Instant::now();
+        let dur = Duration::from_millis(120);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+                let t = (start.elapsed().as_secs_f32() / dur.as_secs_f32()).clamp(0.0, 1.0);
+                let eased = 1.0 - (1.0 - t).powi(3);
+                let mut done = false;
+                let alive = this
+                    .update(cx, |root, cx| {
+                        if root.pdf_page_context_menu.is_none() {
+                            done = true;
+                            return;
+                        }
+                        root.pdf_page_context_menu_progress = eased;
+                        if t >= 1.0 {
+                            done = true;
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive || done {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn animate_pdf_thumb_slides(&mut self, cx: &mut Context<Self>) {
@@ -706,6 +1336,13 @@ impl RootView {
                             saved_page_order: identity,
                             order_undo: Vec::new(),
                             order_redo: Vec::new(),
+                            selected_pages: if page_count > 0 {
+                                std::collections::BTreeSet::from([0])
+                            } else {
+                                std::collections::BTreeSet::new()
+                            },
+                            selection_anchor: if page_count > 0 { Some(0) } else { None },
+                            saved_bytes_dirty: false,
                             rendered_palette: root
                                 .pdf_color_preset
                                 .palette(crate::theme::mode(cx)),
@@ -715,6 +1352,31 @@ impl RootView {
                         for tab in &root.tabs {
                             if tab.path.as_deref() == Some(key.as_str()) {
                                 root.dirty_tabs.insert(tab.id);
+                            }
+                        }
+                    }
+                    // Repair any legacy `pdf_blob` history rows created before
+                    // `pages_moved` was tracked separately (which stored moved
+                    // page counts in `lines_added`).
+                    let versions = root.history.list_versions(&key);
+                    for i in 0..versions.len().saturating_sub(1) {
+                        let cur_v = &versions[i];
+                        let prev_v = &versions[i + 1];
+                        if cur_v.payload_kind == "pdf_blob"
+                            && cur_v.pages_moved == 0
+                            && cur_v.lines_added > 0
+                            && cur_v.lines_removed == 0
+                        {
+                            if let (Some(prev_b), Some(cur_b)) = (
+                                root.history.load_pdf_version(prev_v.id),
+                                root.history.load_pdf_version(cur_v.id),
+                            ) {
+                                let (a, r, m) = pdf_page_diff_counts(&prev_b, &cur_b);
+                                if (a as usize, r as usize, m as usize)
+                                    != (cur_v.lines_added, cur_v.lines_removed, cur_v.pages_moved)
+                                {
+                                    root.history.update_version_stats(cur_v.id, a, r, m);
+                                }
                             }
                         }
                     }
@@ -1290,7 +1952,11 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = *crate::theme::active(cx);
+        for old in self.image_evicted_previews.drain(..) {
+            let _ = window.drop_image(old);
+        }
         let image = self.image_assets.get(path).cloned();
+        let adjusted_preview = self.image_adjusted_previews.get(path).cloned();
 
         let Some((image, image_w, image_h)) = image else {
             if !self.image_loading.contains(path) && !self.image_load_errors.contains(path) {
@@ -1491,9 +2157,13 @@ impl RootView {
                     .w(px(draw_w))
                     .h(px(draw_h))
                     .child(
-                        img(ImageSource::from(image))
-                            .size_full()
-                            .object_fit(ObjectFit::Fill),
+                        img(if let Some(adj_img) = adjusted_preview {
+                            ImageSource::Render(adj_img)
+                        } else {
+                            ImageSource::from(image)
+                        })
+                        .size_full()
+                        .object_fit(ObjectFit::Fill),
                     ),
             );
 
@@ -1927,7 +2597,7 @@ impl RootView {
             .bg(rgba(t.bg_canvas))
             .border_1()
             .border_color(rgba(t.border_color))
-            .rounded(px(12.))
+            .rounded(px(crate::theme::RADIUS_LG))
             .shadow(vec![t.shadow_lg()])
             .opacity(progress)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1969,6 +2639,260 @@ impl RootView {
                 .on_mouse_down(MouseButton::Right, move |_, _, cx| {
                     let _ = root_bg_right.update(cx, |root, cx| {
                         root.image_context_menu = None;
+                        cx.notify();
+                    });
+                })
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
+    /// Dropdown-styled right-click context menu for PDF sidebar pages,
+    /// matching `render_image_context_menu` identically.
+    pub(super) fn render_pdf_page_context_menu(
+        &self,
+        root: WeakEntity<RootView>,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let (path, target_slot, raw_x, raw_y) = self.pdf_page_context_menu.as_ref()?;
+        let doc = self.pdf_docs.get(path)?;
+        let t = *crate::theme::active(cx);
+        let is_dark = crate::theme::mode(cx) == crate::theme::ThemeMode::Dark;
+        let delete_red = if is_dark { 0xff5555ff_u32 } else { 0xc81e1eff_u32 };
+        let progress = self.pdf_page_context_menu_progress.clamp(0.0, 1.0);
+
+        let on_page = target_slot.is_some();
+        let len = doc.page_order.len();
+        let selected_count = doc.selected_pages.len().max(1);
+        let plural = selected_count > 1;
+        let min_sel = doc.selected_pages.iter().next().copied().unwrap_or(doc.active_page);
+        let max_sel = doc
+            .selected_pages
+            .iter()
+            .next_back()
+            .copied()
+            .unwrap_or(doc.active_page);
+        let can_move_up = len > 1 && min_sel > 0;
+        let can_move_down = len > 1 && max_sel + 1 < len;
+        let can_delete = len > selected_count;
+        let clip_count = self
+            .pdf_page_clipboard
+            .as_ref()
+            .map(|c| c.src_pages.len())
+            .unwrap_or(0);
+        let has_clipboard = clip_count > 0;
+
+        const MENU_W: f32 = 192.0;
+        let row_count = if on_page {
+            if has_clipboard { 6 } else { 5 }
+        } else {
+            2
+        };
+        let menu_h = row_count as f32 * 28.0 + 18.0;
+        let vp = window.viewport_size();
+        let max_x = (vp.width.as_f32() - MENU_W - 8.0).max(8.0);
+        let max_y = (vp.height.as_f32() - menu_h - 8.0).max(8.0);
+        let x = raw_x.clamp(8.0, max_x);
+        let y = raw_y.clamp(8.0, max_y);
+
+        let root_bg_left = root.clone();
+        let root_bg_right = root.clone();
+        let root_up = root.clone();
+        let root_down = root.clone();
+        let root_copy = root.clone();
+        let root_paste = root.clone();
+        let root_dup = root.clone();
+        let root_del = root.clone();
+        let root_sel_all = root.clone();
+
+        let item = |id: &'static str,
+                    icon: &'static [u8],
+                    label: &'static str,
+                    enabled: bool,
+                    destructive: bool,
+                    on_click: Box<dyn Fn(&mut Window, &mut App)>| {
+            let fg = if enabled { t.text_primary } else { t.text_muted };
+            div()
+                .id(id)
+                .group(id)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(px(8.))
+                .text_sm()
+                .font_weight(FontWeight(450.0))
+                .text_color(rgba(fg))
+                .when(enabled, |d| {
+                    d.cursor_pointer()
+                        .hover(move |s| {
+                            let s = s.bg(rgba(t.bg_hover));
+                            if destructive {
+                                s.text_color(rgba(delete_red))
+                            } else {
+                                s
+                            }
+                        })
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            on_click(window, cx);
+                            cx.stop_propagation();
+                        })
+                })
+                .when(!enabled, |d| d.opacity(0.45))
+                .child(
+                    svg()
+                        .data(icon)
+                        .w(px(15.))
+                        .h(px(15.))
+                        .flex_shrink_0()
+                        .text_color(rgba(fg))
+                        .when(enabled && destructive, |s| {
+                            s.group_hover(id, move |st| st.text_color(rgba(delete_red)))
+                        }),
+                )
+                .child(label)
+        };
+
+        let divider = || {
+            div()
+                .h(px(1.))
+                .mx(px(6.))
+                .my(px(2.))
+                .bg(rgba(t.border_subtle))
+        };
+
+        let mut panel = div()
+            .occlude()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(MENU_W))
+            .flex()
+            .flex_col()
+            .px(px(4.))
+            .py(px(4.))
+            .gap(px(2.))
+            .bg(rgba(t.bg_canvas))
+            .border_1()
+            .border_color(rgba(t.border_color))
+            .rounded(px(crate::theme::RADIUS_LG))
+            .shadow(vec![t.shadow_lg()])
+            .opacity(progress)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+        if on_page {
+            panel = panel
+                .child(item(
+                    "pdf-ctx-move-up",
+                    ICON_PDF_MOVE_UP,
+                    if plural { "Move Pages Up" } else { "Move Page Up" },
+                    can_move_up,
+                    false,
+                    Box::new(move |_, cx| {
+                        let _ = root_up.update(cx, |root, cx| root.move_selected_pdf_pages(-1, cx));
+                    }),
+                ))
+                .child(item(
+                    "pdf-ctx-move-down",
+                    ICON_PDF_MOVE_DOWN,
+                    if plural { "Move Pages Down" } else { "Move Page Down" },
+                    can_move_down,
+                    false,
+                    Box::new(move |_, cx| {
+                        let _ = root_down.update(cx, |root, cx| root.move_selected_pdf_pages(1, cx));
+                    }),
+                ))
+                .child(divider())
+                .child(item(
+                    "pdf-ctx-copy",
+                    ICON_PDF_COPY,
+                    if plural { "Copy Pages" } else { "Copy Page" },
+                    true,
+                    false,
+                    Box::new(move |_, cx| {
+                        let _ = root_copy.update(cx, |root, cx| root.copy_selected_pdf_pages(cx));
+                    }),
+                ));
+
+            if has_clipboard {
+                panel = panel.child(item(
+                    "pdf-ctx-paste",
+                    ICON_PDF_PASTE,
+                    if clip_count > 1 { "Paste Pages" } else { "Paste Page" },
+                    true,
+                    false,
+                    Box::new(move |_, cx| {
+                        let _ = root_paste.update(cx, |root, cx| root.paste_pdf_pages(cx));
+                    }),
+                ));
+            }
+
+            panel = panel
+                .child(item(
+                    "pdf-ctx-duplicate",
+                    ICON_PDF_DUPLICATE,
+                    if plural { "Duplicate Pages" } else { "Duplicate Page" },
+                    true,
+                    false,
+                    Box::new(move |_, cx| {
+                        let _ = root_dup.update(cx, |root, cx| root.duplicate_selected_pdf_pages(cx));
+                    }),
+                ))
+                .child(divider())
+                .child(item(
+                    "pdf-ctx-delete",
+                    ICON_PDF_DELETE,
+                    if plural { "Delete Pages" } else { "Delete Page" },
+                    can_delete,
+                    true,
+                    Box::new(move |_, cx| {
+                        let _ = root_del.update(cx, |root, cx| root.delete_selected_pdf_pages(cx));
+                    }),
+                ));
+        } else {
+            panel = panel
+                .child(item(
+                    "pdf-ctx-paste-bg",
+                    ICON_PDF_PASTE,
+                    if clip_count > 1 { "Paste Pages" } else { "Paste Page" },
+                    has_clipboard,
+                    false,
+                    Box::new(move |_, cx| {
+                        let _ = root_paste.update(cx, |root, cx| root.paste_pdf_pages(cx));
+                    }),
+                ))
+                .child(item(
+                    "pdf-ctx-select-all",
+                    ICON_PDF_DUPLICATE,
+                    "Select All Pages",
+                    len > 0,
+                    false,
+                    Box::new(move |_, cx| {
+                        let _ = root_sel_all.update(cx, |root, cx| root.select_all_pdf_pages(cx));
+                    }),
+                ));
+        }
+
+        Some(
+            div()
+                .absolute()
+                .top(px(0.))
+                .bottom(px(0.))
+                .left(px(0.))
+                .right(px(0.))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let _ = root_bg_left.update(cx, |root, cx| {
+                        root.pdf_page_context_menu = None;
+                        cx.notify();
+                    });
+                })
+                .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                    let _ = root_bg_right.update(cx, |root, cx| {
+                        root.pdf_page_context_menu = None;
                         cx.notify();
                     });
                 })
@@ -2224,7 +3148,7 @@ impl RootView {
                         .w(px(ARM))
                         .h(px(THICK))
                         .rounded(px(1.))
-                        .bg(rgba(t.accent_fill)),
+                        .bg(rgba(t.accent)),
                 )
                 .child(
                     div()
@@ -2234,7 +3158,7 @@ impl RootView {
                         .w(px(THICK))
                         .h(px(ARM))
                         .rounded(px(1.))
-                        .bg(rgba(t.accent_fill)),
+                        .bg(rgba(t.accent)),
                 )
         };
 
@@ -2361,7 +3285,7 @@ impl RootView {
                                 .w_full()
                                 .h(px(THICK))
                                 .rounded(px(1.))
-                                .bg(rgba(t.accent_fill)),
+                                .bg(rgba(t.accent)),
                         ),
                 )
                 .child(
@@ -2382,7 +3306,7 @@ impl RootView {
                                 .w_full()
                                 .h(px(THICK))
                                 .rounded(px(1.))
-                                .bg(rgba(t.accent_fill)),
+                                .bg(rgba(t.accent)),
                         ),
                 )
                 .child(
@@ -2403,7 +3327,7 @@ impl RootView {
                                 .w(px(THICK))
                                 .h_full()
                                 .rounded(px(1.))
-                                .bg(rgba(t.accent_fill)),
+                                .bg(rgba(t.accent)),
                         ),
                 )
                 .child(
@@ -2424,7 +3348,7 @@ impl RootView {
                                 .w(px(THICK))
                                 .h_full()
                                 .rounded(px(1.))
-                                .bg(rgba(t.accent_fill)),
+                                .bg(rgba(t.accent)),
                         ),
                 )
                 // Live pixel width pill tucked inside the bottom edge of the crop box.
@@ -2445,7 +3369,7 @@ impl RootView {
                                 .rounded(px(6.))
                                 .bg(rgba(t.bg_canvas))
                                 .border_1()
-                                .border_color(rgba(t.border_color))
+                                .border_color(rgba(t.border_strong))
                                 .shadow(vec![t.shadow_sm()])
                                 .font_family(crate::theme::FONT_MONO)
                                 .text_size(px(11.))
@@ -2472,7 +3396,7 @@ impl RootView {
                                 .rounded(px(6.))
                                 .bg(rgba(t.bg_canvas))
                                 .border_1()
-                                .border_color(rgba(t.border_color))
+                                .border_color(rgba(t.border_strong))
                                 .shadow(vec![t.shadow_sm()])
                                 .font_family(crate::theme::FONT_MONO)
                                 .text_size(px(11.))
@@ -2483,5 +3407,256 @@ impl RootView {
                 )
                 .into_any_element(),
         )
+    }
+
+    // ----- Camera Raw live adjustments -----
+
+    fn ensure_image_proxy(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.image_proxies.contains_key(path) || self.image_proxy_loading.contains(path) {
+            return;
+        }
+        self.image_proxy_loading.insert(path.to_string());
+        let key = path.to_string();
+        cx.spawn(async move |this, cx| {
+            let load_path = key.clone();
+            let proxy = cx
+                .background_executor()
+                .spawn(async move { load_image_proxy(&load_path) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.image_proxy_loading.remove(&key);
+                if let Some(proxy) = proxy {
+                    root.image_proxies.insert(key.clone(), proxy);
+                    root.schedule_adjusted_image_preview(&key, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Schedule an off-thread Camera Raw proxy render, coalescing rapid slider
+    /// drags so at most one background render is in flight per image and the UI
+    /// thread stays 100% responsive.
+    fn schedule_adjusted_image_preview(&mut self, path: &str, cx: &mut Context<Self>) {
+        let adj = self
+            .image_adjustments
+            .get(path)
+            .copied()
+            .unwrap_or_default();
+        if adj.is_identity() {
+            self.image_raw_render_dirty.remove(path);
+            if let Some(old) = self.image_adjusted_previews.remove(path) {
+                self.image_evicted_previews.push(old);
+            }
+            return;
+        }
+        let Some(proxy) = self.image_proxies.get(path).cloned() else {
+            return;
+        };
+        if self.image_raw_render_in_flight.contains(path) {
+            self.image_raw_render_dirty.insert(path.to_string());
+            return;
+        }
+        self.image_raw_render_in_flight.insert(path.to_string());
+        self.image_raw_render_dirty.remove(path);
+        let key = path.to_string();
+        cx.spawn(async move |this, cx| {
+            let rendered = cx
+                .background_executor()
+                .spawn(async move { render_adjusted_image_preview(&proxy, &adj) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.image_raw_render_in_flight.remove(&key);
+                let still_non_identity = root
+                    .image_adjustments
+                    .get(&key)
+                    .is_some_and(|a| !a.is_identity());
+                if still_non_identity {
+                    if let Some(img) = rendered {
+                        if let Some(old) = root.image_adjusted_previews.insert(key.clone(), img) {
+                            root.image_evicted_previews.push(old);
+                        }
+                    }
+                }
+                if root.image_raw_render_dirty.remove(&key) && still_non_identity {
+                    root.schedule_adjusted_image_preview(&key, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sync_image_raw_dirty(&mut self, path: &str) {
+        let has_raw = self
+            .image_adjustments
+            .get(path)
+            .is_some_and(|a| !a.is_identity());
+        let has_strokes = self
+            .image_strokes
+            .get(path)
+            .is_some_and(|s| !s.is_empty());
+        let is_dirty = has_raw || has_strokes;
+        let tab_ids: Vec<usize> = self
+            .tabs
+            .iter()
+            .filter(|t| t.path.as_deref() == Some(path))
+            .map(|t| t.id)
+            .collect();
+        for id in tab_ids {
+            if is_dirty {
+                self.dirty_tabs.insert(id);
+            } else {
+                self.dirty_tabs.remove(&id);
+            }
+        }
+    }
+
+    pub(crate) fn set_raw_slider_value(
+        &mut self,
+        path: &str,
+        field: RawSliderField,
+        value: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self
+            .image_adjustments
+            .entry(path.to_string())
+            .or_insert_with(ImageAdjustments::default);
+        let snapped = if value.abs() < 0.015 { 0.0 } else { value.clamp(-1.0, 1.0) };
+        if (entry.get(field) - snapped).abs() < 0.0005 {
+            return;
+        }
+        entry.set(field, snapped);
+        self.ensure_image_proxy(path, cx);
+        self.schedule_adjusted_image_preview(path, cx);
+        self.sync_image_raw_dirty(path);
+        cx.notify();
+    }
+
+    pub(crate) fn begin_raw_slider_drag(
+        &mut self,
+        path: String,
+        field: RawSliderField,
+        pointer_x: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.raw_slider_editing.is_some() {
+            self.commit_raw_slider_edit(cx);
+        }
+        const TRACK_INSET: f32 = 2.5;
+        const MIN_FILL_W: f32 = 10.0;
+        let (box_left, box_w) = self
+            .raw_slider_bounds
+            .borrow()
+            .get(&field)
+            .copied()
+            .unwrap_or((12.0, 180.0));
+        let inner_w = (box_w - TRACK_INSET * 2.0).max(MIN_FILL_W + 1.0);
+        let left_x = box_left + TRACK_INSET + MIN_FILL_W * 0.5;
+        let travel = (inner_w - MIN_FILL_W).max(1.0);
+        let norm = (((pointer_x - left_x) / travel).clamp(0.0, 1.0)) * 2.0 - 1.0;
+        self.raw_slider_drag = Some((path.clone(), field, left_x, travel));
+        self.set_raw_slider_value(&path, field, norm, cx);
+    }
+
+    pub(crate) fn update_raw_slider_drag(
+        &mut self,
+        pointer_x: f32,
+        left_pressed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !left_pressed {
+            self.raw_slider_drag = None;
+            return;
+        }
+        let Some((path, field, left_x, travel)) = self.raw_slider_drag.clone() else {
+            return;
+        };
+        let norm = (((pointer_x - left_x) / travel.max(1.0)).clamp(0.0, 1.0)) * 2.0 - 1.0;
+        self.set_raw_slider_value(&path, field, norm, cx);
+    }
+
+    pub(crate) fn end_raw_slider_drag(&mut self) {
+        self.raw_slider_drag = None;
+    }
+
+    pub(crate) fn reset_image_adjustments(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.raw_slider_editing = None;
+        self.image_adjustments.remove(path);
+        if let Some(old) = self.image_adjusted_previews.remove(path) {
+            self.image_evicted_previews.push(old);
+        }
+        self.sync_image_raw_dirty(path);
+        cx.notify();
+    }
+
+    pub(crate) fn begin_raw_slider_edit(
+        &mut self,
+        path: String,
+        field: RawSliderField,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((ref cur_path, cur_field, _, _)) = self.raw_slider_editing {
+            if cur_path == &path && cur_field == field {
+                return;
+            }
+            self.commit_raw_slider_edit(cx);
+        }
+        self.raw_slider_drag = None;
+        let val = self
+            .image_adjustments
+            .get(&path)
+            .map(|a| a.get(field))
+            .unwrap_or(0.0);
+        let initial = field.format_value(val);
+        self.raw_slider_editing = Some((path, field, initial, true));
+        cx.notify();
+    }
+
+    pub(crate) fn commit_raw_slider_edit(&mut self, cx: &mut Context<Self>) {
+        let Some((path, field, draft, _)) = self.raw_slider_editing.take() else {
+            return;
+        };
+        let trimmed = draft.trim();
+        if let Ok(parsed) = trimmed.parse::<f32>() {
+            let norm = if matches!(field, RawSliderField::Exposure) {
+                (parsed / 2.0).clamp(-1.0, 1.0)
+            } else {
+                (parsed / 100.0).clamp(-1.0, 1.0)
+            };
+            self.set_raw_slider_value(&path, field, norm, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_raw_slider_edit(&mut self, cx: &mut Context<Self>) {
+        self.raw_slider_editing = None;
+        cx.notify();
+    }
+
+    pub(crate) fn step_raw_slider_edit(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some((path, cur_field, _, _)) = self.raw_slider_editing.clone() else {
+            return;
+        };
+        self.commit_raw_slider_edit(cx);
+        const ALL: [RawSliderField; 10] = [
+            RawSliderField::Brightness,
+            RawSliderField::Exposure,
+            RawSliderField::Contrast,
+            RawSliderField::Highlights,
+            RawSliderField::Shadows,
+            RawSliderField::Vignette,
+            RawSliderField::Saturation,
+            RawSliderField::Vibrance,
+            RawSliderField::Temperature,
+            RawSliderField::Tint,
+        ];
+        if let Some(pos) = ALL.iter().position(|&f| f == cur_field) {
+            let next = (pos as isize + delta).rem_euclid(ALL.len() as isize) as usize;
+            self.begin_raw_slider_edit(path, ALL[next], cx);
+        }
     }
 }
