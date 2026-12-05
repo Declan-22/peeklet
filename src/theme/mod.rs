@@ -4,8 +4,8 @@ pub mod theme;
 
 pub use state::{active, init, mode, toggle};
 pub use theme::{
-    FONT_MONO, FONT_SERIF, FONT_TEXT, FONT_UI, PAD_CARD, PAD_MENU, RADIUS_LG, RADIUS_MD,
-    RADIUS_SM, RADIUS_XL, Theme, ThemeMode, WEIGHT_MEDIUM, lerp_rgb, with_alpha,
+    FONT_MONO, FONT_PLAYFUL, FONT_SERIF, FONT_TEXT, FONT_UI, PAD_CARD, PAD_MENU, RADIUS_LG,
+    RADIUS_MD, RADIUS_SM, RADIUS_XL, Theme, ThemeMode, WEIGHT_MEDIUM, lerp_rgb, with_alpha,
 };
 
 /// Convert a design-time pixel value (at 100% UI scale, where 1rem = 16px)

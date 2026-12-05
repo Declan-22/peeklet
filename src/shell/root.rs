@@ -80,6 +80,102 @@ pub(crate) struct FileInfo {
     pub modified: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileColorPalette {
+    pub path: String,
+    pub file_name: String,
+    pub name: Option<String>,
+    pub swatches: Vec<Option<[u8; 3]>>,
+}
+
+impl FileColorPalette {
+    pub fn display_name(&self) -> &str {
+        self.name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.file_name)
+    }
+
+    pub fn has_any_filled(&self) -> bool {
+        self.swatches.iter().any(|s| s.is_some())
+    }
+}
+
+fn parse_color_palettes(raw: &str) -> Vec<FileColorPalette> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(path) = parts.next() else {
+            continue;
+        };
+        let Some(hexes) = parts.next() else {
+            continue;
+        };
+        let custom_name = parts
+            .next()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let path = path.trim();
+        if path.is_empty() {
+            continue;
+        }
+        let mut swatches = Vec::new();
+        for tok in hexes.split(',') {
+            let trimmed = tok.trim();
+            if trimmed == "-" {
+                swatches.push(None);
+                continue;
+            }
+            let s = trimmed.strip_prefix('#').unwrap_or(trimmed);
+            if s.len() == 6 {
+                if let (Ok(r), Ok(g), Ok(b)) = (
+                    u8::from_str_radix(&s[0..2], 16),
+                    u8::from_str_radix(&s[2..4], 16),
+                    u8::from_str_radix(&s[4..6], 16),
+                ) {
+                    swatches.push(Some([r, g, b]));
+                }
+            }
+        }
+        if swatches.iter().any(|s| s.is_some()) || custom_name.is_some() || swatches.len() > 6 {
+            out.push(FileColorPalette {
+                file_name: file_name_of(path),
+                name: custom_name,
+                path: path.to_string(),
+                swatches,
+            });
+        }
+    }
+    out
+}
+
+fn serialize_color_palettes(palettes: &[FileColorPalette]) -> String {
+    let mut lines = Vec::new();
+    for p in palettes {
+        if !p.has_any_filled()
+            && p.name.as_deref().unwrap_or("").trim().is_empty()
+            && p.swatches.len() <= 6
+        {
+            continue;
+        }
+        let hexes: Vec<String> = p
+            .swatches
+            .iter()
+            .map(|slot| match slot {
+                Some(c) => format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2]),
+                None => "-".to_string(),
+            })
+            .collect();
+        if let Some(name) = p.name.as_deref().filter(|s| !s.trim().is_empty()) {
+            let clean_name = name.replace(['\t', '\r', '\n'], " ");
+            lines.push(format!("{}\t{}\t{}", p.path, hexes.join(","), clean_name));
+        } else {
+            lines.push(format!("{}\t{}", p.path, hexes.join(",")));
+        }
+    }
+    lines.join("\n")
+}
+
 impl FileInfo {
     fn empty() -> Self {
         Self {
@@ -557,6 +653,20 @@ pub struct RootView {
     pub(crate) raw_slider_editing: Option<(String, super::media_io::RawSliderField, String, bool)>,
     /// Last painted `(left_x, width)` of each Camera Raw slider track for accurate dragging.
     pub(crate) raw_slider_bounds: Rc<std::cell::RefCell<HashMap<super::media_io::RawSliderField, (f32, f32)>>>,
+    /// Saved eyedropper color palettes grouped by source image file path.
+    pub(crate) color_palettes: Vec<FileColorPalette>,
+    /// Live eyedropper hover preview: `(rgb, window_pos)`.
+    pub(crate) eyedropper_hover: Option<([u8; 3], Point<gpui::Pixels>)>,
+    /// Last color picked via the eyedropper, armed for stamping into a swatch slot.
+    pub(crate) eyedropper_picked: Option<[u8; 3]>,
+    /// Currently hovered swatch `(palette_path, swatch_idx)` in the Color Palette panel.
+    pub(crate) palette_hovered_swatch: Option<(String, usize)>,
+    /// Currently hovered delete-swatch button `(palette_path, swatch_idx)` for tooltip display.
+    pub(crate) palette_delete_hover: Option<(String, usize)>,
+    /// Active inline rename on a Color Palette header: `(palette_path, draft)`.
+    pub(crate) palette_renaming: Option<(String, String)>,
+    /// Brief copy confirmation `(palette_path, swatch_idx, format_label)` on a swatch.
+    pub(crate) palette_copied_badge: Option<(String, usize, &'static str)>,
     pub(super) image_loading: HashSet<String>,
     pub(super) image_load_errors: HashSet<String>,
     pub(super) pdf_docs: HashMap<String, PdfDocState>,
@@ -925,6 +1035,10 @@ impl RootView {
         if let Some(root_path) = &project_root {
             project_expanded.insert(root_path.clone());
         }
+        let color_palettes = store
+            .get("color_palettes")
+            .map(|raw| parse_color_palettes(&raw))
+            .unwrap_or_default();
 
         let mut view = Self {
             tabs,
@@ -937,8 +1051,8 @@ impl RootView {
             left_sidebar_progress: if visible_left.is_some() { 1.0 } else { 0.0 },
             left_sidebar_target: if visible_left.is_some() { 1.0 } else { 0.0 },
             left_sidebar_animating: false,
-            sidebar_toggle_pos: Self::sidebar_panel_index(visible_left),
-            sidebar_toggle_target: Self::sidebar_panel_index(visible_left),
+            sidebar_toggle_pos: 0.0,
+            sidebar_toggle_target: 0.0,
             sidebar_toggle_animating: false,
             right_width: width("panels.right.width", DOCK_DEFAULT_WIDTH),
             drag: None,
@@ -975,6 +1089,13 @@ impl RootView {
             raw_slider_drag: None,
             raw_slider_editing: None,
             raw_slider_bounds: Rc::new(std::cell::RefCell::new(HashMap::new())),
+            color_palettes,
+            eyedropper_hover: None,
+            eyedropper_picked: None,
+            palette_hovered_swatch: None,
+            palette_delete_hover: None,
+            palette_renaming: None,
+            palette_copied_badge: None,
             image_loading: HashSet::new(),
             image_load_errors: HashSet::new(),
             pdf_docs: HashMap::new(),
@@ -1187,7 +1308,8 @@ impl RootView {
             | PanelKind::History
             | PanelKind::Info
             | PanelKind::PdfPages
-            | PanelKind::CameraRaw => DockSide::Left,
+            | PanelKind::CameraRaw
+            | PanelKind::ColorPalette => DockSide::Left,
         }
     }
 
@@ -1318,12 +1440,13 @@ impl RootView {
         let mut target = remembered.unwrap_or_else(|| self.default_sidebar_panel_for_active_tab());
         if (target == PanelKind::PdfPages && !is_pdf)
             || (target == PanelKind::CameraRaw && !is_image)
+            || (target == PanelKind::ColorPalette && !is_image && self.color_palettes.is_empty())
         {
             target = self.default_sidebar_panel_for_active_tab();
         }
         self.visible_left = Some(target);
         self.clear_bookmark_hover();
-        let idx = Self::sidebar_panel_index(Some(target));
+        let idx = self.sidebar_panel_index(Some(target));
         self.sidebar_toggle_pos = idx;
         self.sidebar_toggle_target = idx;
     }
@@ -1839,6 +1962,10 @@ impl RootView {
     /// Switch the active image-toolbar tool via keyboard shortcut (`1`–`6`).
     fn select_image_tool(&mut self, index: usize, cx: &mut Context<Self>) {
         self.set_toolbar_tooltip_hover(None, cx);
+        if index != 6 {
+            self.eyedropper_hover = None;
+            self.eyedropper_picked = None;
+        }
         if index == 5 {
             if self.image_toolbar_tool == 5 {
                 self.cancel_image_crop(cx);
@@ -1851,9 +1978,227 @@ impl RootView {
             }
             self.image_toolbar_tool = index;
             self.set_ink_popup(None, cx);
+            if index == 6 {
+                if let Some(path) = self
+                    .tabs
+                    .get(self.active_tab)
+                    .and_then(|t| t.path.clone())
+                {
+                    self.ensure_image_proxy(&path, cx);
+                }
+            }
         }
         self.image_shapes_dropdown_open = false;
         cx.notify();
+    }
+
+    pub(crate) fn sample_image_pixel(&self, path: &str, u: f32, v: f32) -> Option<[u8; 3]> {
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return None;
+        }
+        let proxy = self.image_proxies.get(path)?;
+        if proxy.width == 0 || proxy.height == 0 {
+            return None;
+        }
+        let px_x = ((u * proxy.width as f32).floor() as u32).min(proxy.width - 1);
+        let px_y = ((v * proxy.height as f32).floor() as u32).min(proxy.height - 1);
+        let idx = ((px_y * proxy.width + px_x) as usize) * 4;
+        if idx + 3 >= proxy.rgba.len() {
+            return None;
+        }
+        let mut rgba = [
+            proxy.rgba[idx],
+            proxy.rgba[idx + 1],
+            proxy.rgba[idx + 2],
+            proxy.rgba[idx + 3],
+        ];
+        if let Some(adj) = self.image_adjustments.get(path) {
+            if *adj != super::media_io::ImageAdjustments::default() {
+                let mut single = rgba.to_vec();
+                super::media_io::apply_image_adjustments(&mut single, 1, 1, adj, false);
+                rgba = [single[0], single[1], single[2], single[3]];
+            }
+        }
+        Some([rgba[0], rgba[1], rgba[2]])
+    }
+
+    pub(crate) fn pick_eyedropper_color(&mut self, rgb: [u8; 3], cx: &mut Context<Self>) {
+        self.eyedropper_picked = Some(rgb);
+        let hex = super::color_names::format_hex(rgb);
+        let name = super::color_names::nearest_color_name(rgb);
+        cx.write_to_clipboard(ClipboardItem::new_string(hex.clone()));
+        self.set_status_message(format!("Picked {name} ({hex}) — click a swatch slot to save"));
+        cx.notify();
+    }
+
+    pub(crate) fn save_color_palettes(&self) {
+        self.store
+            .set("color_palettes", &serialize_color_palettes(&self.color_palettes));
+    }
+
+    pub(crate) fn stamp_palette_swatch(
+        &mut self,
+        path: &str,
+        slot_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rgb) = self.eyedropper_picked else {
+            return;
+        };
+        let min_len = (slot_idx + 1).max(6);
+        if let Some(pos) = self.color_palettes.iter().position(|p| p.path == path) {
+            let pal = &mut self.color_palettes[pos];
+            if pal.swatches.len() < min_len {
+                pal.swatches.resize(min_len, None);
+            }
+            pal.swatches[slot_idx] = Some(rgb);
+        } else {
+            let mut swatches = vec![None; min_len];
+            swatches[slot_idx] = Some(rgb);
+            self.color_palettes.insert(
+                0,
+                FileColorPalette {
+                    file_name: file_name_of(path),
+                    name: None,
+                    path: path.to_string(),
+                    swatches,
+                },
+            );
+        }
+        let hex = super::color_names::format_hex(rgb);
+        let name = super::color_names::nearest_color_name(rgb);
+        self.set_status_message(format!("Saved {name} ({hex}) to palette"));
+        self.save_color_palettes();
+        cx.notify();
+    }
+
+    pub(crate) fn add_palette_slot(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self.color_palettes.iter().position(|p| p.path == path) {
+            let pal = &mut self.color_palettes[pos];
+            if pal.swatches.len() < 6 {
+                pal.swatches.resize(6, None);
+            }
+            pal.swatches.push(None);
+        } else {
+            self.color_palettes.insert(
+                0,
+                FileColorPalette {
+                    file_name: file_name_of(path),
+                    name: None,
+                    path: path.to_string(),
+                    swatches: vec![None; 7],
+                },
+            );
+        }
+        self.save_color_palettes();
+        cx.notify();
+    }
+
+    pub(crate) fn remove_palette_swatch(
+        &mut self,
+        path: &str,
+        slot_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let is_active = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.path.as_deref())
+            == Some(path);
+        if let Some(pos) = self.color_palettes.iter().position(|p| p.path == path) {
+            let pal = &mut self.color_palettes[pos];
+            if slot_idx < pal.swatches.len() {
+                if pal.swatches[slot_idx].is_some() {
+                    // Clear the filled swatch back to an empty container (preserving gaps).
+                    pal.swatches[slot_idx] = None;
+                } else if pal.swatches.len() > 6 {
+                    // Remove an extra empty container when more than 6 exist.
+                    pal.swatches.remove(slot_idx);
+                }
+            }
+            if !is_active && !pal.has_any_filled() && pal.name.is_none() {
+                self.color_palettes.remove(pos);
+            }
+            self.palette_hovered_swatch = None;
+            self.palette_delete_hover = None;
+            self.save_color_palettes();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn start_palette_rename(
+        &mut self,
+        path: String,
+        current_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette_renaming = Some((path, current_name));
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub(crate) fn commit_palette_rename(&mut self, cx: &mut Context<Self>) {
+        let Some((path, draft)) = self.palette_renaming.take() else {
+            return;
+        };
+        let trimmed = draft.trim().to_string();
+        let next_name = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        if let Some(pal) = self.color_palettes.iter_mut().find(|p| p.path == path) {
+            pal.name = next_name;
+        } else if next_name.is_some() {
+            self.color_palettes.insert(
+                0,
+                FileColorPalette {
+                    file_name: file_name_of(&path),
+                    name: next_name,
+                    path,
+                    swatches: Vec::new(),
+                },
+            );
+        }
+        self.save_color_palettes();
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_palette_rename(&mut self, cx: &mut Context<Self>) {
+        self.palette_renaming = None;
+        cx.notify();
+    }
+
+    pub(crate) fn copy_palette_swatch(
+        &mut self,
+        path: &str,
+        slot_idx: usize,
+        rgb: [u8; 3],
+        fmt: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let value = match fmt {
+            "OKLCH" => super::color_names::format_oklch(rgb),
+            "RGB" => super::color_names::format_rgb(rgb),
+            _ => super::color_names::format_hex(rgb),
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+        self.set_status_message(format!("Copied {value}"));
+        let key = (path.to_string(), slot_idx, fmt);
+        self.palette_copied_badge = Some(key.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(900))
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                if root.palette_copied_badge.as_ref() == Some(&key) {
+                    root.palette_copied_badge = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn handle_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -2133,6 +2478,42 @@ impl RootView {
             }
             return;
         }
+        // When renaming a palette in the Color Palette sidebar, capture typing/Enter/Escape.
+        if self.palette_renaming.is_some() {
+            let clean = !mods.control && !mods.platform && !mods.alt;
+            match ev.keystroke.key.as_str() {
+                "escape" => {
+                    self.cancel_palette_rename(cx);
+                }
+                "enter" => {
+                    self.commit_palette_rename(cx);
+                }
+                "backspace" if clean => {
+                    if let Some((_, ref mut draft)) = self.palette_renaming {
+                        draft.pop();
+                        self.reset_caret_blink();
+                        cx.notify();
+                    }
+                }
+                _ if clean => {
+                    if let Some(s) = &ev.keystroke.key_char {
+                        let filtered: String = s
+                            .chars()
+                            .filter(|c| !c.is_control() && *c != '\r' && *c != '\n' && *c != '\t')
+                            .collect();
+                        if !filtered.is_empty() {
+                            if let Some((_, ref mut draft)) = self.palette_renaming {
+                                draft.push_str(&filtered);
+                                self.reset_caret_blink();
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         // When renaming a version in the Version History sidebar, capture typing/Enter/Escape.
         if self.history_renaming.is_some() {
             let clean = !mods.control && !mods.platform && !mods.alt;
@@ -2295,9 +2676,18 @@ impl RootView {
                         self.select_image_tool(5, cx);
                         return;
                     }
+                    "7" => {
+                        self.select_image_tool(6, cx);
+                        return;
+                    }
                     "escape" => {
                         if self.image_toolbar_tool == 5 {
                             self.cancel_image_crop(cx);
+                        } else if self.image_toolbar_tool == 6 {
+                            self.image_toolbar_tool = 0;
+                            self.eyedropper_hover = None;
+                            self.eyedropper_picked = None;
+                            cx.notify();
                         } else {
                             self.set_ink_popup(None, cx);
                             if self.image_shapes_dropdown_open {
@@ -4836,10 +5226,13 @@ impl RootView {
                         .filter(|&p| {
                             (p != PanelKind::PdfPages || self.active_is_pdf())
                                 && (p != PanelKind::CameraRaw || self.active_is_image())
+                                && (p != PanelKind::ColorPalette
+                                    || self.active_is_image()
+                                    || !self.color_palettes.is_empty())
                         })
                         .unwrap_or_else(|| self.default_sidebar_panel_for_active_tab());
                     self.visible_left = Some(target);
-                    let idx = Self::sidebar_panel_index(Some(target));
+                    let idx = self.sidebar_panel_index(Some(target));
                     self.sidebar_toggle_pos = idx;
                     self.sidebar_toggle_target = idx;
                     if let Some(tab) = self.tabs.get(self.active_tab) {
@@ -4857,11 +5250,18 @@ impl RootView {
         cx.notify();
     }
 
-    fn sidebar_panel_index(kind: Option<PanelKind>) -> f32 {
+    fn sidebar_panel_index(&self, kind: Option<PanelKind>) -> f32 {
         match kind {
             Some(PanelKind::Bookmarks) => 1.0,
             Some(PanelKind::History) => 2.0,
             Some(PanelKind::PdfPages) | Some(PanelKind::CameraRaw) => 3.0,
+            Some(PanelKind::ColorPalette) => {
+                if self.active_is_image() || self.active_is_pdf() {
+                    4.0
+                } else {
+                    3.0
+                }
+            }
             _ => 0.0,
         }
     }
@@ -4915,7 +5315,7 @@ impl RootView {
                 if let Some(tab) = self.tabs.get(self.active_tab) {
                     self.tab_sidebar_panels.insert(tab.id, kind);
                 }
-                let target_idx = Self::sidebar_panel_index(Some(kind));
+                let target_idx = self.sidebar_panel_index(Some(kind));
                 self.animate_sidebar_toggle(target_idx, cx);
                 if self.left_sidebar_target < 1.0 {
                     self.animate_left_sidebar(1.0, cx);
@@ -9818,6 +10218,71 @@ impl Render for RootView {
                         ),
                 ).with_priority(10000))
             })
+            .when(
+                self.active_is_image()
+                    && self.image_toolbar_tool == 6
+                    && self.eyedropper_hover.is_some(),
+                |d| {
+                    let (rgb, pos) = self.eyedropper_hover.unwrap();
+                    let name = super::color_names::nearest_color_name(rgb);
+                    let hex = super::color_names::format_hex(rgb);
+                    let swatch_rgba = super::color_names::rgb_to_rgba_u32(rgb);
+                    let vp = window.viewport_size();
+                    let pill_x = (pos.x.as_f32() + 12.0).min((vp.width.as_f32() - 190.0).max(8.0));
+                    let pill_y = (pos.y.as_f32() + 12.0).min((vp.height.as_f32() - 46.0).max(8.0));
+                    d.child(
+                        deferred(
+                            div()
+                                .absolute()
+                                .left(px(pill_x))
+                                .top(px(pill_y))
+                                .p(px(2.))
+                                .pr(rem(10.))
+                                .rounded(rem(8.))
+                                .bg(rgba(t.bg_elevated))
+                                .border_1()
+                                .border_color(rgba(t.border_color))
+                                .shadow(vec![t.shadow_md()])
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(rem(8.))
+                                .child(
+                                    div()
+                                        .w(rem(30.))
+                                        .h(rem(30.))
+                                        .rounded(rem(6.))
+                                        .flex_shrink_0()
+                                        .bg(rgba(swatch_rgba)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .font_family(crate::theme::FONT_PLAYFUL)
+                                                .text_size(rem(13.5))
+                                                .line_height(rem(15.))
+                                                .text_color(rgba(t.text_primary))
+                                                .whitespace_nowrap()
+                                                .child(name),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(crate::theme::FONT_MONO)
+                                                .text_size(rem(10.5))
+                                                .line_height(rem(13.))
+                                                .text_color(rgba(t.text_muted))
+                                                .whitespace_nowrap()
+                                                .child(hex),
+                                        ),
+                                ),
+                        )
+                        .with_priority(9000),
+                    )
+                },
+            )
             .when(self.settings_open || self.settings_progress > 0.005, |d| {
                 let is_dark = crate::theme::mode(cx) == ThemeMode::Dark;
                 d.child(render_settings_modal(

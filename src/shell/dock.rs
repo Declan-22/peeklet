@@ -11,13 +11,13 @@ use gpui::{
 use super::actions::OpenFolder;
 use super::media_io::{ImageAdjustments, RawSliderField};
 use super::panels::{
-    DockSide, ICON_BOOKMARKS, ICON_BOOKMARKS_EMPTY, ICON_CAMERA_RAW, ICON_FILES, ICON_HISTORY,
-    ICON_HISTORY_EMPTY, ICON_UNBOOKMARK, PanelKind,
+    DockSide, ICON_BOOKMARKS, ICON_BOOKMARKS_EMPTY, ICON_CAMERA_RAW, ICON_COLOR_PALETTE,
+    ICON_FILES, ICON_HISTORY, ICON_HISTORY_EMPTY, ICON_UNBOOKMARK, PanelKind,
 };
 use super::root::{ProjectEntry, RootView};
 use super::syntax::is_code_path;
 use super::tooltip::render_anchored_tooltip;
-use crate::theme::{ThemeMode, WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
+use crate::theme::{FONT_PLAYFUL, ThemeMode, WEIGHT_MEDIUM, lerp_rgb, rem, with_alpha};
 
 pub const DOCK_DEFAULT_WIDTH: f32 = 240.0;
 pub const DOCK_HANDLE_WIDTH: f32 = 10.0;
@@ -167,7 +167,872 @@ impl DockView {
             PanelKind::Info => self.render_info(cx),
             PanelKind::PdfPages => self.render_pdf_pages(window, cx),
             PanelKind::CameraRaw => self.render_camera_raw(cx),
+            PanelKind::ColorPalette => self.render_color_palette(cx),
         }
+    }
+
+    fn render_color_palette(&self, cx: &mut App) -> AnyElement {
+        let Some(entity) = self.root.upgrade() else {
+            return div().into_any_element();
+        };
+        let t = *crate::theme::active(cx);
+        let (
+            active_path,
+            active_is_image,
+            eyedropper_active,
+            saved_palettes,
+            picked,
+            copied_badge,
+            renaming,
+            delete_hover,
+            tooltip_display,
+            tooltip_progress,
+        ) = {
+            let s = entity.read(cx);
+            let active_path = s.tabs.get(s.active_tab).and_then(|tab| tab.path.clone());
+            (
+                active_path,
+                s.active_is_image(),
+                s.image_toolbar_tool == 6,
+                s.color_palettes.clone(),
+                s.eyedropper_picked,
+                s.palette_copied_badge.clone(),
+                s.palette_renaming.clone(),
+                s.palette_delete_hover.clone(),
+                s.toolbar_tooltip_display,
+                s.toolbar_tooltip_progress,
+            )
+        };
+        let is_dark = crate::theme::mode(cx) == ThemeMode::Dark;
+        let active_picked = if eyedropper_active { picked } else { None };
+
+        // Build display order: active file's palette pinned to the top (even if
+        // empty when viewing an image, so empty slots are ready to be stamped),
+        // followed by all other saved file palettes.
+        struct DisplayPalette {
+            path: String,
+            display_name: String,
+            swatches: Vec<Option<[u8; 3]>>,
+            is_active: bool,
+        }
+        let mut display: Vec<DisplayPalette> = Vec::new();
+        if let Some(ref ap) = active_path {
+            if let Some(existing) = saved_palettes.iter().find(|p| &p.path == ap) {
+                display.push(DisplayPalette {
+                    path: existing.path.clone(),
+                    display_name: existing.display_name().to_string(),
+                    swatches: existing.swatches.clone(),
+                    is_active: true,
+                });
+            } else if active_is_image {
+                let file_name = std::path::Path::new(ap)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| ap.clone());
+                display.push(DisplayPalette {
+                    path: ap.clone(),
+                    display_name: file_name,
+                    swatches: Vec::new(),
+                    is_active: true,
+                });
+            }
+        }
+        for pal in &saved_palettes {
+            if active_path.as_deref() == Some(pal.path.as_str()) {
+                continue;
+            }
+            if pal.has_any_filled() {
+                display.push(DisplayPalette {
+                    path: pal.path.clone(),
+                    display_name: pal.display_name().to_string(),
+                    swatches: pal.swatches.clone(),
+                    is_active: false,
+                });
+            }
+        }
+
+        const ICON_SWATCH_DELETE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M18 6 6 18M6 6l12 12" />
+</svg>"#;
+
+        let header = div()
+            .w_full()
+            .h(rem(26.))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px(rem(10.))
+            .pb(rem(4.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(rem(5.))
+                    .child(
+                        svg()
+                            .data(ICON_COLOR_PALETTE)
+                            .w(rem(13.))
+                            .h(rem(13.))
+                            .flex_shrink_0()
+                            .text_color(rgba(t.text_faint)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgba(t.text_faint))
+                            .child("Color Palette"),
+                    ),
+            )
+            .when_some(active_picked, |h, rgb| {
+                let hex = super::color_names::format_hex(rgb);
+                let swatch_rgba = super::color_names::rgb_to_rgba_u32(rgb);
+                h.child(
+                    div()
+                        .h(rem(20.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(rem(5.))
+                        .pl(px(2.))
+                        .pr(rem(6.))
+                        .rounded(rem(6.))
+                        .bg(rgba(t.bg_canvas))
+                        .border_1()
+                        .border_color(rgba(t.border_subtle))
+                        .child(
+                            div()
+                                .w(rem(14.))
+                                .h(rem(14.))
+                                .rounded(rem(4.))
+                                .flex_shrink_0()
+                                .bg(rgba(swatch_rgba)),
+                        )
+                        .child(
+                            div()
+                                .pt(px(1.))
+                                .font_family(crate::theme::FONT_MONO)
+                                .text_size(rem(10.5))
+                                .line_height(rem(12.))
+                                .text_color(rgba(t.text_secondary))
+                                .child(hex),
+                        ),
+                )
+            });
+
+        // Full-bleed edge-to-edge exact column widths: guarantees every row and
+        // column aligns pixel-perfectly regardless of empty vs filled or text length.
+        let sidebar_w = (self.width - 1.0).max(120.0);
+        let cols = ((sidebar_w / 220.0).ceil() as usize).max(1);
+        let col_w = sidebar_w / cols as f32;
+        let left_col_w = (col_w * 0.8).round();
+        const SWATCH_H: f32 = 72.0;
+
+        // Shared color-name font size across all swatches so if one shrinks, all shrink together.
+        // Generous line-height prevents Bagel Fat One descenders (y, g, p, q, j) from cropping.
+        let inner_text_w = (col_w - 20.0).max(40.0);
+        let max_char_units = display
+            .iter()
+            .flat_map(|pal| pal.swatches.iter().flatten())
+            .map(|&rgb| {
+                super::color_names::nearest_color_name(rgb)
+                    .chars()
+                    .map(|c| if c == ' ' { 0.35 } else { 0.63 })
+                    .sum::<f32>()
+            })
+            .fold(1.0_f32, f32::max);
+        let name_font_size = (inner_text_w / max_char_units).clamp(11.5, 17.0);
+        let name_line_h = (name_font_size * 1.35).max(16.0);
+
+        let (overlay_bg, overlay_fg, overlay_div, overlay_hov, delete_hov_bg) = if is_dark {
+            (
+                0x000000cc_u32,
+                0xfafaf8f0_u32,
+                0xffffff1a_u32,
+                0xffffff1c_u32,
+                0xef444440_u32,
+            )
+        } else {
+            (
+                0xffffffdc_u32,
+                0x181816f2_u32,
+                0x00000018_u32,
+                0x00000012_u32,
+                0xef44442c_u32,
+            )
+        };
+
+        let mut list = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(rem(14.));
+
+        if display.is_empty() {
+            list = list.child(
+                div()
+                    .w_full()
+                    .py(rem(28.))
+                    .px(rem(12.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(rem(6.))
+                    .child(
+                        svg()
+                            .data(ICON_COLOR_PALETTE)
+                            .w(rem(30.))
+                            .h(rem(30.))
+                            .text_color(rgba(t.text_faint)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgba(t.text_primary))
+                            .text_center()
+                            .child("No palettes yet"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(t.text_muted))
+                            .text_center()
+                            .child("Use the Eyedropper on an image, then click a swatch slot."),
+                    ),
+            );
+        }
+
+        for (pal_idx, pal) in display.into_iter().enumerate() {
+            // Active image palette always shows at least 6 containers regardless of layout.
+            // Inactive palettes only show their filled swatches.
+            let (slots, total_slots): (Vec<Option<[u8; 3]>>, usize) =
+                if pal.is_active && active_is_image {
+                    let count = pal.swatches.len().max(6);
+                    let mut s = pal.swatches.clone();
+                    if s.len() < count {
+                        s.resize(count, None);
+                    }
+                    (s, count)
+                } else {
+                    let filled: Vec<Option<[u8; 3]>> = pal
+                        .swatches
+                        .iter()
+                        .copied()
+                        .filter(|c| c.is_some())
+                        .collect();
+                    let count = filled.len();
+                    (filled, count)
+                };
+            if total_slots == 0 {
+                continue;
+            }
+            let num_rows = (total_slots + cols - 1) / cols;
+            let can_delete_empty = pal.is_active && active_is_image && total_slots > 6;
+
+            let mut grid = div().w_full().flex().flex_col().gap(px(0.));
+            for row_i in 0..num_rows {
+                let mut row_el = div().w_full().flex().flex_row().gap(px(0.));
+                for col_i in 0..cols {
+                    let slot_idx = row_i * cols + col_i;
+                    if slot_idx >= total_slots {
+                        row_el = row_el.child(
+                            div()
+                                .w(px(col_w))
+                                .flex_shrink_0()
+                                .h(rem(SWATCH_H)),
+                        );
+                        continue;
+                    }
+
+                    if let Some(rgb) = slots[slot_idx] {
+                        // Filled swatch: NO border, solid color fill, playful font name + hex
+                        // in the bottom-left, full-swatch fade overlay on hover.
+                        let name = super::color_names::nearest_color_name(rgb);
+                        let hex = super::color_names::format_hex(rgb);
+                        let swatch_rgba = super::color_names::rgb_to_rgba_u32(rgb);
+                        let (title_fg, hex_fg, _, _) =
+                            super::color_names::swatch_text_colors(rgb);
+
+                        let can_restamp =
+                            pal.is_active && active_is_image && active_picked.is_some();
+                        let show_copy_overlay = active_picked.is_none();
+                        let fade_key = format!("swatch-hov-{}-{}", pal.path, slot_idx);
+                        let restamp_fade_key =
+                            format!("swatch-restamp-{}-{}", pal.path, slot_idx);
+                        let hov_k = if show_copy_overlay {
+                            entity.read(cx).fade(&fade_key)
+                        } else {
+                            0.0
+                        };
+                        let restamp_hov_k = if can_restamp {
+                            entity.read(cx).fade(&restamp_fade_key)
+                        } else {
+                            0.0
+                        };
+                        let del_hovered = show_copy_overlay
+                            && delete_hover
+                                .as_ref()
+                                .is_some_and(|(p, i)| p == &pal.path && *i == slot_idx);
+
+                        let root_hov = self.root.clone();
+                        let path_hov = pal.path.clone();
+                        let fade_key_hov = fade_key.clone();
+
+                        let copy_row = |fmt: &'static str, label: &'static str, has_bottom_border: bool| {
+                            let root_cp = self.root.clone();
+                            let path_cp = pal.path.clone();
+                            let is_copied = copied_badge.as_ref().is_some_and(|(p, i, f)| {
+                                p == &pal.path && *i == slot_idx && *f == fmt
+                            });
+                            div()
+                                .id(format!("swatch-copy-{pal_idx}-{slot_idx}-{fmt}"))
+                                .w_full()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .px(rem(10.))
+                                .cursor_pointer()
+                                .text_size(rem(11.))
+                                .line_height(rem(13.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgba(overlay_fg))
+                                .when(has_bottom_border, |d| {
+                                    d.border_b_1().border_color(rgba(overlay_div))
+                                })
+                                .hover(move |s| s.bg(rgba(overlay_hov)))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    let _ = root_cp.update(cx, |root, cx| {
+                                        root.copy_palette_swatch(&path_cp, slot_idx, rgb, fmt, cx);
+                                    });
+                                    cx.stop_propagation();
+                                })
+                                .child(if is_copied { "Copied!" } else { label })
+                        };
+
+                        let root_rm = self.root.clone();
+                        let path_rm = pal.path.clone();
+                        let root_del_hov = self.root.clone();
+                        let path_del_hov = pal.path.clone();
+                        let show_del_tip = del_hovered
+                            && tooltip_display == Some("palette-swatch-clear")
+                            && tooltip_progress > 0.005;
+                        let delete_col = div()
+                            .id(format!("swatch-rm-{pal_idx}-{slot_idx}"))
+                            .relative()
+                            .flex_1()
+                            .h_full()
+                            .border_l_1()
+                            .border_color(rgba(overlay_div))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgba(delete_hov_bg)))
+                            .on_hover(move |hov, _, cx| {
+                                let _ = root_del_hov.update(cx, |root, cx| {
+                                    if *hov {
+                                        root.palette_delete_hover =
+                                            Some((path_del_hov.clone(), slot_idx));
+                                        root.set_toolbar_tooltip_hover(
+                                            Some("palette-swatch-clear"),
+                                            cx,
+                                        );
+                                    } else if root.palette_delete_hover.as_ref()
+                                        == Some(&(path_del_hov.clone(), slot_idx))
+                                    {
+                                        root.palette_delete_hover = None;
+                                        root.clear_toolbar_tooltip_hover(
+                                            "palette-swatch-clear",
+                                            cx,
+                                        );
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = root_rm.update(cx, |root, cx| {
+                                    root.palette_delete_hover = None;
+                                    root.dismiss_toolbar_tooltip("palette-swatch-clear", cx);
+                                    root.remove_palette_swatch(&path_rm, slot_idx, cx);
+                                });
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                svg()
+                                    .data(ICON_SWATCH_DELETE)
+                                    .w(rem(13.))
+                                    .h(rem(13.))
+                                    .text_color(rgba(overlay_fg)),
+                            )
+                            .when(show_del_tip, |d| {
+                                d.child(render_anchored_tooltip(
+                                    "Clear Swatch",
+                                    None,
+                                    tooltip_progress,
+                                    &t,
+                                ))
+                            });
+
+                        let root_stamp = self.root.clone();
+                        let path_stamp = pal.path.clone();
+                        let root_restamp_hov = self.root.clone();
+                        let restamp_fade_key_hov = restamp_fade_key.clone();
+                        let cell = div()
+                            .id(format!("palette-swatch-{pal_idx}-{slot_idx}"))
+                            .relative()
+                            .w(px(col_w))
+                            .flex_shrink_0()
+                            .h(rem(SWATCH_H))
+                            .bg(rgba(swatch_rgba))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .justify_end()
+                            .items_start()
+                            .px(rem(10.))
+                            .py(rem(7.))
+                            .when(can_restamp, |d| {
+                                d.cursor_pointer()
+                                    .on_hover(move |hov, _, cx| {
+                                        let _ = root_restamp_hov.update(cx, |root, cx| {
+                                            root.animate_fade(
+                                                &restamp_fade_key_hov,
+                                                if *hov { 1.0 } else { 0.0 },
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        let _ = root_stamp.update(cx, |root, cx| {
+                                            root.stamp_palette_swatch(&path_stamp, slot_idx, cx);
+                                        });
+                                        cx.stop_propagation();
+                                    })
+                            })
+                            .when(show_copy_overlay, |d| {
+                                d.on_hover(move |hov, _, cx| {
+                                    let _ = root_hov.update(cx, |root, cx| {
+                                        root.animate_fade(
+                                            &fade_key_hov,
+                                            if *hov { 1.0 } else { 0.0 },
+                                            cx,
+                                        );
+                                        if *hov {
+                                            root.palette_hovered_swatch =
+                                                Some((path_hov.clone(), slot_idx));
+                                        } else {
+                                            if root.palette_hovered_swatch.as_ref()
+                                                == Some(&(path_hov.clone(), slot_idx))
+                                            {
+                                                root.palette_hovered_swatch = None;
+                                            }
+                                            if root.palette_delete_hover.as_ref()
+                                                == Some(&(path_hov.clone(), slot_idx))
+                                            {
+                                                root.palette_delete_hover = None;
+                                                root.clear_toolbar_tooltip_hover(
+                                                    "palette-swatch-clear",
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .overflow_x_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .font_family(FONT_PLAYFUL)
+                                    .text_size(rem(name_font_size))
+                                    .line_height(rem(name_line_h))
+                                    .text_color(rgba(title_fg))
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .font_family(crate::theme::FONT_MONO)
+                                    .text_size(rem(11.))
+                                    .line_height(rem(14.))
+                                    .text_color(rgba(hex_fg))
+                                    .child(hex),
+                            )
+                            .when(restamp_hov_k > 0.01, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .bg(rgba(0x00000024))
+                                        .opacity(restamp_hov_k),
+                                )
+                            })
+                            .when(hov_k > 0.01, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .bg(rgba(overlay_bg))
+                                        .opacity(hov_k)
+                                        .flex()
+                                        .flex_row()
+                                        .child(
+                                            div()
+                                                .w(px(left_col_w))
+                                                .flex_shrink_0()
+                                                .h_full()
+                                                .flex()
+                                                .flex_col()
+                                                .child(copy_row("HEX", "Copy Hex", true))
+                                                .child(copy_row("OKLCH", "Copy OKLCH", true))
+                                                .child(copy_row("RGB", "Copy RGB", false)),
+                                        )
+                                        .child(delete_col),
+                                )
+                            });
+
+                        row_el = row_el.child(cell);
+                    } else {
+                        // Empty swatch container: bg_sunken, with 2px bg_canvas border ONLY
+                        // on edges shared with another empty container (never against filled).
+                        let above_is_empty = row_i > 0
+                            && slots
+                                .get((row_i - 1) * cols + col_i)
+                                .copied()
+                                .flatten()
+                                .is_none();
+                        let left_is_empty = col_i > 0
+                            && slots
+                                .get(row_i * cols + (col_i - 1))
+                                .copied()
+                                .flatten()
+                                .is_none();
+                        let can_stamp = pal.is_active && active_is_image && active_picked.is_some();
+                        let show_empty_delete = can_delete_empty && !can_stamp;
+                        let empty_fade_key = format!("swatch-empty-del-{}-{}", pal.path, slot_idx);
+                        let empty_hov_k = if show_empty_delete {
+                            entity.read(cx).fade(&empty_fade_key)
+                        } else {
+                            0.0
+                        };
+                        let empty_del_hovered = show_empty_delete
+                            && delete_hover
+                                .as_ref()
+                                .is_some_and(|(p, i)| p == &pal.path && *i == slot_idx);
+                        let show_empty_del_tip = empty_del_hovered
+                            && tooltip_display == Some("palette-swatch-remove")
+                            && tooltip_progress > 0.005;
+
+                        let root_stamp = self.root.clone();
+                        let path_stamp = pal.path.clone();
+
+                        let mut cell = div()
+                            .id(format!("palette-empty-{pal_idx}-{slot_idx}"))
+                            .relative()
+                            .w(px(col_w))
+                            .flex_shrink_0()
+                            .h(rem(SWATCH_H))
+                            .bg(rgba(t.bg_sunken))
+                            .border_color(rgba(t.bg_canvas))
+                            .when(above_is_empty, |d| d.border_t_2())
+                            .when(left_is_empty, |d| d.border_l_2());
+
+                        if can_stamp {
+                            cell = cell
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(t.bg_hover)))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    let _ = root_stamp.update(cx, |root, cx| {
+                                        root.stamp_palette_swatch(&path_stamp, slot_idx, cx);
+                                    });
+                                    cx.stop_propagation();
+                                });
+                        } else if show_empty_delete {
+                            let root_hov = self.root.clone();
+                            let path_hov = pal.path.clone();
+                            let fade_key_hov = empty_fade_key.clone();
+                            let root_rm = self.root.clone();
+                            let path_rm = pal.path.clone();
+                            cell = cell
+                                .cursor_pointer()
+                                .on_hover(move |hov, _, cx| {
+                                    let _ = root_hov.update(cx, |root, cx| {
+                                        root.animate_fade(
+                                            &fade_key_hov,
+                                            if *hov { 1.0 } else { 0.0 },
+                                            cx,
+                                        );
+                                        if *hov {
+                                            root.palette_delete_hover =
+                                                Some((path_hov.clone(), slot_idx));
+                                            root.set_toolbar_tooltip_hover(
+                                                Some("palette-swatch-remove"),
+                                                cx,
+                                            );
+                                        } else if root.palette_delete_hover.as_ref()
+                                            == Some(&(path_hov.clone(), slot_idx))
+                                        {
+                                            root.palette_delete_hover = None;
+                                            root.clear_toolbar_tooltip_hover(
+                                                "palette-swatch-remove",
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    let _ = root_rm.update(cx, |root, cx| {
+                                        root.palette_delete_hover = None;
+                                        root.dismiss_toolbar_tooltip("palette-swatch-remove", cx);
+                                        root.remove_palette_swatch(&path_rm, slot_idx, cx);
+                                    });
+                                    cx.stop_propagation();
+                                })
+                                .when(empty_hov_k > 0.01, |d| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .bg(rgba(delete_hov_bg))
+                                            .opacity(empty_hov_k)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                svg()
+                                                    .data(ICON_SWATCH_DELETE)
+                                                    .w(rem(16.))
+                                                    .h(rem(16.))
+                                                    .text_color(rgba(overlay_fg)),
+                                            ),
+                                    )
+                                })
+                                .when(show_empty_del_tip, |d| {
+                                    d.child(render_anchored_tooltip(
+                                        "Remove Swatch",
+                                        None,
+                                        tooltip_progress,
+                                        &t,
+                                    ))
+                                });
+                        }
+
+                        row_el = row_el.child(cell);
+                    }
+                }
+                grid = grid.child(row_el);
+            }
+
+            let is_renaming_this = renaming
+                .as_ref()
+                .is_some_and(|(p, _)| p == &pal.path);
+            let rename_draft = renaming
+                .as_ref()
+                .filter(|(p, _)| p == &pal.path)
+                .map(|(_, d)| d.clone())
+                .unwrap_or_default();
+
+            let root_rename_btn = self.root.clone();
+            let path_rename_btn = pal.path.clone();
+            let cur_name_for_btn = pal.display_name.clone();
+
+            let palette_header_row = div()
+                .w_full()
+                .px(rem(10.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(rem(6.))
+                .child(if is_renaming_this {
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(rem(24.))
+                        .px(rem(6.))
+                        .rounded(rem(5.))
+                        .bg(rgba(t.bg_sunken))
+                        .border_1()
+                        .border_color(rgba(t.border_strong))
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(rem(14.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgba(t.text_primary))
+                        .child(format!("{rename_draft}|"))
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(rem(15.))
+                        .line_height(rem(20.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgba(t.text_primary))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(pal.display_name)
+                        .into_any_element()
+                })
+                .child(
+                    div()
+                        .id(format!("palette-rename-{pal_idx}"))
+                        .w(rem(24.))
+                        .h(rem(24.))
+                        .flex_shrink_0()
+                        .rounded(rem(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(t.bg_hover)))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = root_rename_btn.update(cx, |root, cx| {
+                                if root
+                                    .palette_renaming
+                                    .as_ref()
+                                    .is_some_and(|(p, _)| p == &path_rename_btn)
+                                {
+                                    root.commit_palette_rename(cx);
+                                } else {
+                                    root.start_palette_rename(
+                                        path_rename_btn.clone(),
+                                        cur_name_for_btn.clone(),
+                                        cx,
+                                    );
+                                }
+                            });
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            svg()
+                                .data(ICON_HISTORY_RENAME)
+                                .w(rem(18.))
+                                .h(rem(18.))
+                                .text_color(rgba(if is_renaming_this {
+                                    t.text_primary
+                                } else {
+                                    t.text_secondary
+                                })),
+                        ),
+                );
+
+            let add_slot_btn = if pal.is_active && active_is_image {
+                const ICON_PALETTE_PLUS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12.001 4.001v16m8-8h-16" />
+</svg>"#;
+                let root_add = self.root.clone();
+                let root_add_hov = self.root.clone();
+                let path_add = pal.path.clone();
+                let show_add_tip = tooltip_display == Some("palette-add-slot")
+                    && tooltip_progress > 0.005;
+                Some(
+                    div()
+                        .w_full()
+                        .px(px(4.))
+                        .pt(rem(4.))
+                        .child(
+                            div()
+                                .id(format!("palette-add-slot-{pal_idx}"))
+                                .relative()
+                                .w_full()
+                                .h(rem(26.))
+                                .rounded(rem(6.))
+                                .bg(rgba(t.bg_canvas))
+                                .border_1()
+                                .border_color(rgba(t.border_subtle))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(rgba(t.bg_sunken))
+                                        .border_color(rgba(t.border_color))
+                                })
+                                .on_hover(move |hov, _, cx| {
+                                    let _ = root_add_hov.update(cx, |root, cx| {
+                                        if *hov {
+                                            root.set_toolbar_tooltip_hover(
+                                                Some("palette-add-slot"),
+                                                cx,
+                                            );
+                                        } else {
+                                            root.clear_toolbar_tooltip_hover(
+                                                "palette-add-slot",
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                })
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    let _ = root_add.update(cx, |root, cx| {
+                                        root.dismiss_toolbar_tooltip("palette-add-slot", cx);
+                                        root.add_palette_slot(&path_add, cx);
+                                    });
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    svg()
+                                        .data(ICON_PALETTE_PLUS)
+                                        .w(rem(15.))
+                                        .h(rem(15.))
+                                        .text_color(rgba(t.text_secondary)),
+                                )
+                                .when(show_add_tip, |d| {
+                                    d.child(render_anchored_tooltip(
+                                        "Add Swatch",
+                                        None,
+                                        tooltip_progress,
+                                        &t,
+                                    ))
+                                }),
+                        ),
+                )
+            } else {
+                None
+            };
+
+            list = list.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(rem(4.))
+                    .child(palette_header_row)
+                    .child(grid)
+                    .when_some(add_slot_btn, |d, btn| d.child(btn)),
+            );
+        }
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(list)
+            .into_any_element()
     }
 
     fn render_history(&self, cx: &mut App) -> AnyElement {

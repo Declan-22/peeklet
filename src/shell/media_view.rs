@@ -2220,6 +2220,46 @@ impl RootView {
                     cx.notify();
                 });
             });
+        } else if self.image_toolbar_tool == 6 {
+            // Eyedropper tool: live hover color preview + click to pick & copy HEX.
+            let root_move = root.clone();
+            let path_move = path.to_string();
+            let origin_move = ink_origin.clone();
+            let img_w_f = (image_w as f32).max(1.0);
+            let img_h_f = (image_h as f32).max(1.0);
+            preview = preview
+                .cursor(CursorStyle::Crosshair)
+                .on_mouse_move(move |ev: &gpui::MouseMoveEvent, _w, cx| {
+                    let (ox, oy) = origin_move.get();
+                    let u = (ev.position.x.as_f32() - ox) / (img_w_f * scale_x);
+                    let v = (ev.position.y.as_f32() - oy) / (img_h_f * scale_y);
+                    let pos = ev.position;
+                    let _ = root_move.update(cx, |root, cx| {
+                        let next = root.sample_image_pixel(&path_move, u, v).map(|rgb| (rgb, pos));
+                        if root.eyedropper_hover != next {
+                            root.eyedropper_hover = next;
+                            cx.notify();
+                        }
+                    });
+                });
+
+            let root_down = root.clone();
+            let path_down = path.to_string();
+            let origin_down = ink_origin.clone();
+            preview = preview.on_mouse_down(
+                MouseButton::Left,
+                move |ev: &MouseDownEvent, _w, cx| {
+                    let (ox, oy) = origin_down.get();
+                    let u = (ev.position.x.as_f32() - ox) / (img_w_f * scale_x);
+                    let v = (ev.position.y.as_f32() - oy) / (img_h_f * scale_y);
+                    let _ = root_down.update(cx, |root, cx| {
+                        if let Some(rgb) = root.sample_image_pixel(&path_down, u, v) {
+                            root.pick_eyedropper_color(rgb, cx);
+                        }
+                    });
+                    cx.stop_propagation();
+                },
+            );
         }
 
         let mut preview = preview.child(self.render_image_ink_layer(
@@ -3411,7 +3451,7 @@ impl RootView {
 
     // ----- Camera Raw live adjustments -----
 
-    fn ensure_image_proxy(&mut self, path: &str, cx: &mut Context<Self>) {
+    pub(super) fn ensure_image_proxy(&mut self, path: &str, cx: &mut Context<Self>) {
         if self.image_proxies.contains_key(path) || self.image_proxy_loading.contains(path) {
             return;
         }

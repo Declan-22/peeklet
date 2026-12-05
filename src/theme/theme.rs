@@ -4,6 +4,7 @@ use gpui::{BoxShadow, FontWeight, Point, px, rgba};
 pub const FONT_UI: &str = "Geist";
 pub const FONT_MONO: &str = "Paper Mono";
 pub const FONT_SERIF: &str = "Libre Baskerville";
+pub const FONT_PLAYFUL: &str = "Bagel Fat One";
 // Default face for previewed text (overridable per file type).
 pub const FONT_TEXT: &str = "Geist";
 

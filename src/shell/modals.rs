@@ -270,6 +270,10 @@ const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 keys: &["6"],
             },
             ShortcutEntry {
+                label: "Eyedropper Tool",
+                keys: &["7"],
+            },
+            ShortcutEntry {
                 label: "Apply Crop",
                 keys: &["Enter"],
             },

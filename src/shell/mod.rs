@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod chrome;
+pub(super) mod color_names;
 pub mod context_menu;
 pub mod dock;
 pub mod dropdown;

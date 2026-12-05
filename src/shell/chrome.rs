@@ -13,7 +13,8 @@ use super::dropdown::{ENTRY_HEIGHT, PANEL_PADDING_X, PANEL_PADDING_Y};
 use super::ink;
 use super::media_io::PdfColorPreset;
 use super::panels::{
-    ICON_BOOKMARKS, ICON_CAMERA_RAW, ICON_FILES, ICON_HISTORY, ICON_PDF, PanelKind,
+    ICON_BOOKMARKS, ICON_CAMERA_RAW, ICON_COLOR_PALETTE, ICON_FILES, ICON_HISTORY, ICON_PDF,
+    PanelKind,
 };
 use super::root::{INK_PALETTE, INK_SIZE_MIN, MarkdownViewMode, RootView, Tab};
 use super::tooltip::render_anchored_tooltip;
@@ -1586,6 +1587,11 @@ const TOOLBAR_ICON_CROP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" wid
 	</g>
 </svg>"#;
 
+const TOOLBAR_ICON_EYEDROPPER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
+	<path d="M0 0h24v24H0z" fill="none" />
+	<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="m15 11.25l1.5 1.5l.75-.75V8.758l2.276-.61a3 3 0 1 0-3.675-3.675l-.61 2.277H12l-.75.75l1.5 1.5M15 11.25l-8.47 8.47c-.34.34-.8.53-1.28.53s-.94.19-1.28.53l-.97.97l-.75-.75l.97-.97c.34-.34.53-.8.53-1.28s.19-.94.53-1.28L12.75 9M15 11.25L12.75 9" />
+</svg>"#;
+
 const TOOLBAR_ICON_RECT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24">
 	<path d="M0 0h24v24H0z" fill="none" />
 	<path fill="none" stroke="currentColor" stroke-width="1.5" d="M2.5 12c0-4.478 0-6.718 1.391-8.109S7.521 2.5 12 2.5c4.478 0 6.718 0 8.109 1.391S21.5 7.521 21.5 12c0 4.478 0 6.718-1.391 8.109S16.479 21.5 12 21.5c-4.478 0-6.718 0-8.109-1.391S2.5 16.479 2.5 12Z" />
@@ -2380,11 +2386,17 @@ impl gpui::RenderOnce for Toolbar {
                         // Clicking the tool that is already active opens its
                         // colour and size settings.
                         if index == 5 {
+                            root.eyedropper_hover = None;
+                            root.eyedropper_picked = None;
                             if root.image_toolbar_tool == 5 {
                                 root.cancel_image_crop(cx);
                             } else {
                                 root.begin_image_crop(cx);
                             }
+                        } else if index == 6 && root.image_toolbar_tool == 6 {
+                            root.image_toolbar_tool = 0;
+                            root.eyedropper_hover = None;
+                            root.eyedropper_picked = None;
                         } else if root.image_toolbar_tool == index && matches!(index, 1 | 2) {
                             let tool = index as u8;
                             let next = if root.ink_popup == Some(tool) {
@@ -2397,8 +2409,21 @@ impl gpui::RenderOnce for Toolbar {
                             if root.image_toolbar_tool == 5 {
                                 root.cancel_image_crop(cx);
                             }
+                            if index != 6 {
+                                root.eyedropper_hover = None;
+                                root.eyedropper_picked = None;
+                            }
                             root.image_toolbar_tool = index;
                             root.set_ink_popup(None, cx);
+                            if index == 6 {
+                                if let Some(path) = root
+                                    .tabs
+                                    .get(root.active_tab)
+                                    .and_then(|t| t.path.clone())
+                                {
+                                    root.ensure_image_proxy(&path, cx);
+                                }
+                            }
                         }
                         root.image_shapes_dropdown_open = false;
                         cx.notify();
@@ -2879,6 +2904,8 @@ impl gpui::RenderOnce for Toolbar {
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = root_for_shape.update(cx, |root, cx| {
                             root.dismiss_toolbar_tooltip("toolbar-tool-shapes", cx);
+                            root.eyedropper_hover = None;
+                            root.eyedropper_picked = None;
                             root.image_toolbar_tool = 4;
                             root.image_shapes_dropdown_open = !root.image_shapes_dropdown_open;
                             cx.notify();
@@ -2982,6 +3009,15 @@ impl gpui::RenderOnce for Toolbar {
                 TOOLBAR_ICON_CROP,
                 "Crop",
                 Some("6"),
+            ));
+            // Eyedropper (6)
+            bar = bar.child(tool_button(
+                root.clone(),
+                "toolbar-tool-6",
+                6,
+                TOOLBAR_ICON_EYEDROPPER,
+                "Eyedropper",
+                Some("7"),
             ));
 
             // Far-right Cancel / Save buttons when Crop is active.
@@ -4766,8 +4802,10 @@ impl gpui::RenderOnce for SidebarBottomBar {
             history_active,
             pdf_active,
             raw_active,
+            palette_active,
             is_pdf,
             is_image,
+            has_palettes,
             toggle_pos,
             tooltip_display,
             tooltip_progress,
@@ -4782,27 +4820,35 @@ impl gpui::RenderOnce for SidebarBottomBar {
                     s.panel_visible(PanelKind::History),
                     s.panel_visible(PanelKind::PdfPages),
                     s.panel_visible(PanelKind::CameraRaw),
+                    s.panel_visible(PanelKind::ColorPalette),
                     s.active_is_pdf(),
                     s.active_is_image(),
+                    !s.color_palettes.is_empty(),
                     s.sidebar_toggle_pos,
                     s.toolbar_tooltip_display,
                     s.toolbar_tooltip_progress,
                 )
             })
-            .unwrap_or((false, false, false, false, false, false, false, 0.0, None, 0.0));
+            .unwrap_or((
+                false, false, false, false, false, false, false, false, false, 0.0, None, 0.0,
+            ));
 
         const TRACK_PAD: f32 = 1.0;
         const BTN_SIZE: f32 = 21.0;
         const BTN_GAP: f32 = 2.0;
         const STEP: f32 = BTN_SIZE + BTN_GAP;
         let has_extra = is_pdf || is_image;
-        let max_idx = if has_extra { 3.0 } else { 2.0 };
+        let show_palette = is_image || has_palettes;
+        let palette_slot: usize = if has_extra { 4 } else { 3 };
+        let btn_count: f32 = 3.0 + if has_extra { 1.0 } else { 0.0 } + if show_palette { 1.0 } else { 0.0 };
+        let max_idx = (btn_count - 1.0).max(0.0);
         let slide_pos = toggle_pos.clamp(0.0, max_idx);
         let has_active = files_active
             || bookmarks_active
             || history_active
             || (is_pdf && pdf_active)
-            || (is_image && raw_active);
+            || (is_image && raw_active)
+            || (show_palette && palette_active);
 
         let panel_btn = |slot_idx: usize,
                          id: &'static str,
@@ -4870,7 +4916,6 @@ impl gpui::RenderOnce for SidebarBottomBar {
             wrap
         };
 
-        let btn_count = if has_extra { 4.0 } else { 3.0 };
         let inner_w = btn_count * BTN_SIZE + (btn_count - 1.0) * BTN_GAP;
 
         let inner_track = div()
@@ -4936,6 +4981,17 @@ impl gpui::RenderOnce for SidebarBottomBar {
                     15.0,
                     raw_active,
                     PanelKind::CameraRaw,
+                ))
+            })
+            .when(show_palette, |track| {
+                track.child(panel_btn(
+                    palette_slot,
+                    "sidebar-palette-toggle",
+                    "Color Palette",
+                    ICON_COLOR_PALETTE,
+                    15.0,
+                    palette_active,
+                    PanelKind::ColorPalette,
                 ))
             });
 
